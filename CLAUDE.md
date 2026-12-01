@@ -443,6 +443,34 @@ collision／plan_failed／exec_failed／canceled／moveit_down／internal）。�
     ＝右手中指沒碰東西就讀 ≥ 50，any 一根到門檻整隻手凍結。改 **handpackage 加壓力零點**：wait_touch → closing 那一刻記
     `grip.base[side]`（log「壓力零點」、/hand/status grip.base），門檻與 hold 模式都看「讀數 − 零點」。smoke_grip 加情境 18（18 組 61 項全過，
     本機 ROS_DOMAIN_ID=87 跑）。HandClient.holding 也扣零點（錯誤訊息附讀數、零點）。中指為什麼有讀數（感測器偏移或碰到拇指）沒查。
+- **手腕往下（傾斜夾取，2026-12-01，使用者要的）**：上禮拜實機分開測（測試區移到位置 + 網頁夾取）：正上方夾有機率失敗（四指只能直彎、
+  只有大拇指能側擺），四指往下 30～45° 比較好夾。使用者要主控能控制「手腕往下幾度」。
+  - 角度 = 繞手掌左右軸、指尖往下（= 第 7 軸 *wrist1Joint 的方向，URDF 算過它的轉軸剛好是手掌左右軸）。**最後位置要跟著角度改**
+    （使用者問的）：掌心點在第 7 軸前 13.6 cm、指尖約 24 cm，停在原處再彎 30° 掌心往下 6.5、指尖往下約 12 cm（45°：9、17）→ 壓進瓶蓋、撞桌。
+    做法：掌心仍在瓶蓋正上方，高度 = palm_gap_cm + 照手的外形算的「斜了要多抬」（demo_poses.standoff，手指伸直、離瓶 1 cm，
+    減掉 0° 的，0° 維持原本）+ `grasp.tilt_extra_cm`（實測微調，使用者說要多抬多少要測了才知道，先照算的試）。
+    算出來：b1 30° +0、45° +1.4；b2 30° +0.9、45° +1.8 cm；手最低處離桌 ≥ 3.1 cm。
+  - 手指水平朝向：/arm_ik_target 要整個姿態，用 armpackage ChainIK（關節範圍同 moveit_bridge，`tilt_grasp.load_kinematics`）每 10° 掃，
+    挑「最長一段可行範圍的中間」先試（`order_yaws`，`grasp.fingers` 有給就離它近的先），bridge 回 unreachable／joint_limit／collision／
+    plan_failed 就換下一個（最多 4 個），exec_failed／canceled 不換。抓取、放置各找一次，同一隻手、角度、目標（四捨五入到 cm）有快取。
+  - **找方向太慢 → 改 `find_yaws`（2026-12-01 晚，使用者實機測：夾起來好一點，但一次取放多了 20 幾秒）**：原本 36 個方向一個一個解
+    （`feasible_yaws`，留著當對照），.200 跑 ZED＋影像時（load 15～17）45° 抓取一次 15.7 秒、放置 14.6 秒，task_manager 裡再慢
+    約 40%（22.6、21.9 秒：兩個 /joint_states 訂閱 120 Hz = 每秒 240 次回呼，閒著也吃 45% CPU、搶 GIL）。
+    新做法：「手腕往下 t、手指朝哪都可以」= 手上 (cos t, 0, sin t) 這根軸朝正下方 → 複製一份 ChainIK、工具座標繞 Y 轉 −t（`axis_ik`），
+    用現成的 axis 模式一次解出一個到得了的方向（最多 4 個不同的起點），再往兩邊每 10° 用旁邊的解當起點接著解。
+    離線 96 種擺法：第一個方向 80 種一樣、10 種是可行範圍分兩段先試另一段（也到得了）、沒有找不到的；快 11 倍（到不了的快 40 倍）。
+    .200 同樣負載：抓取 0.8～1.0、放置 0.55～0.7、測試區一點 0.5～0.6 秒，挑到的第一個方向跟原本一樣。
+    「斜了要多抬」（0.5～0.9 秒）也有快取（手、角度、藥瓶尺寸）。沒改 armpackage。/joint_states 回呼吃 CPU 的事沒處理（使用者選先做這兩項）。
+    離線：b1 在桌面 (18.9, 28) 傾 0～45° 手指朝內 40～朝外 30 都可以（先試朝前）；(18.9, 12) 很窄，只有朝內約 90°（0° 時也一樣窄）。
+  - 程式：`tilt_grasp.py`（tilted_R、extra_height_m、feasible_yaws、order_yaws、load_kinematics）；adapters ArmClient `tilt`、
+    `tilt_extra_cm`、`tilt_yaws`、`move_pose`（/arm_ik_mode full → /arm_ik_arm 這隻手 → 0.3 秒後 /arm_ik_target，做完 /arm_ik_arm auto）、
+    `move_tilted`；grasp_plan `raised`；task_manager `/manip/tilt`（0～60，**任務執行中不改**：預抓和抓取姿態要一樣）、status `tilt`、
+    _pick 傾斜時不交給 bridge 選手（姿態跟手有關）、預抓／抓取／抬起同一個姿態、**夾取那一步桌子上方加厚改成 place_table_margin_cm**（抬起後改回）、
+    放置用一樣的角度和多抬（`_grasp_tilt`），手指朝向照放置點重挑；測試區「移到座標（從上方）」「移到藥瓶上方」也套用（藥瓶上方填 1 = 抓取姿勢）。
+    網頁控制列「手腕往下」欄位（執行中網頁先擋）。設定檔 `grasp.tilt_deg` 0（= 原本的抓法）、`tilt_extra_cm` 0。package.xml 加 geometry_msgs。
+  - 測過：單元測試 168 項（新 test_tilt_grasp.py）；本機假的流程（記錄呼叫的 dry client 跑 _run／_run_test／_tilt_cb）；
+    本機私有 domain + 假 moveit_bridge 測 ArmClient 送出順序、位置（含高度補償）、quaternion、collision 換朝向、exec_failed 不換。
+    **.200 實機還沒測**。S3-05 狀態欄位多 `tilt`（文件要對）。.200 改前備份 `~/backup_20261201_tilt/`。
 
 ## 還沒做的
 

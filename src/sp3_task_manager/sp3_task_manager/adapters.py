@@ -21,8 +21,10 @@ START_TOUCH_FRAC = 0.2   # 錄好的路線：起點就碰到的物體，只在�
 START_WINDOW_FRAC = 0.05  # 「起點就碰到」算到路程前這麼多：站姿左手拇指離加厚的桌子只有 0.6，差零點幾度就變成第 2 點才碰到
                           # （2026-11-19 22:27：第 2/85 點 lh_thumb_distal↔桌子，起點沒碰到 → 整條不走）
 
+from sp3_task_manager import demo_poses as dp
 from sp3_task_manager import grasp_plan as gp
 from sp3_task_manager import ready_path as rp
+from sp3_task_manager import tilt_grasp as tg
 from sp3_task_manager.errors import (BOTTLE_NOT_FOUND, DRIVER_ERROR, GRASP_FAILED,
                                      HAND_STATE_LOST, JOINT_STATE_LOST, OUT_OF_RANGE, TaskError)
 
@@ -140,6 +142,16 @@ class ArmClient:
         self.pub_obstacles = node.create_publisher(String, '/arm_ik_obstacles', LATCHED_QOS)
         self.pub_attach = node.create_publisher(String, '/arm_attach', 10)
         self.pub_stop = node.create_publisher(Bool, '/arm_stop', 10)
+        # 手腕往下（傾斜夾取，2026-12-01，見 tilt_grasp.py）：從上方抓時指尖往下幾度。網頁 /manip/tilt 可以改，
+        # 重開任務管理回到設定檔 grasp.tilt_deg。不是 0 時抓取、放置改送 /arm_ik_target（任意姿態），/arm_move 只有固定方向
+        self.tilt = float(self.cfg.get('tilt_deg') or 0.0)
+        self._tilt_kit = None      # {手: (ik, 關節名, IK 起點, 手的外形)}：第一次用到才讀（要讀 STL）
+        self._yaw_cache = {}       # (手, 角度, 目標四捨五入到 cm) → 到得了的朝向：同一個位置再測不用再算（.200 上一次 0.5～1 秒）
+        self._extra_cache = {}     # (手, 角度, 藥瓶尺寸) → 照手的外形算的多抬幾 cm（.200 上一次 0.5～0.9 秒）
+        from geometry_msgs.msg import PoseStamped
+        self.pub_target = node.create_publisher(PoseStamped, '/arm_ik_target', 10)
+        self.pub_ik_arm = node.create_publisher(String, '/arm_ik_arm', 10)
+        self.pub_ik_mode = node.create_publisher(String, '/arm_ik_mode', 10)
         self.held = None           # 掛在手上的物體 (手, id)，失敗時要拿掉
         self.scene_wait = cfg['obstacles']['scene_wait_s']
         self.scene_confirm = cfg['obstacles']['scene_confirm_s']
@@ -394,6 +406,108 @@ class ArmClient:
             task, lambda: self.pub_move.publish(String(data=json.dumps(d))), what, cmd='move')
         return res.get('arm') or arm
 
+    # ------------------------------------------------------------------
+    # 手腕往下（傾斜夾取）：/arm_ik_target，姿態、掌心高度、手指朝向見 tilt_grasp.py
+    # ------------------------------------------------------------------
+    TILT_RETRY = ('[unreachable]', '[joint_limit]', '[collision]', '[plan_failed]')   # 這幾種換一個手指朝向再試
+
+    def set_tilt(self, deg):
+        self.tilt = float(deg)
+
+    def _kit(self, arm):
+        if self._tilt_kit is None:
+            from ament_index_python.packages import get_package_prefix, get_package_share_directory
+            from sp3_task_manager.arm_shape import ArmShape
+            lib, urdf, lim = tg.default_paths(get_package_prefix, get_package_share_directory)
+            shape = ArmShape(urdf, get_package_share_directory, meshes=True)
+            kit = {}
+            for a in rp.ARMS:
+                ik, joints, seeds = tg.load_kinematics(a, lib, urdf, lim)
+                kit[a] = (ik, joints, seeds, dp.hand_in_palm(shape, a, joints))
+            self._tilt_kit = kit
+        return self._tilt_kit[arm]
+
+    def tilt_extra_cm(self, arm, size_m):
+        """手腕往下時掌心要比 0° 多抬多少（cm）：照手的外形算的（tilt_grasp.extra_height_m）+ 設定檔 grasp.tilt_extra_cm
+        （實測微調）。size_m = 藥瓶 (直徑, 直徑, 高)。0° 回 0。"""
+        if self.tilt <= 0:
+            return 0.0
+        key = (arm, round(self.tilt, 1), tuple(round(float(v), 4) for v in size_m))
+        geo = self._extra_cache.get(key)
+        if geo is None:
+            geo = tg.extra_height_m(self._kit(arm)[3], arm, self.tilt, size_m) * 100.0
+            if len(self._extra_cache) > 100:
+                self._extra_cache.clear()
+            self._extra_cache[key] = geo
+        return geo + float(self.cfg.get('tilt_extra_cm') or 0.0)
+
+    def _offset_cm(self, arm):
+        return float((self.cfg.get('arm_z_offset_cm') or {}).get(arm, 0.0))
+
+    def tilt_yaws(self, task, arm, points_cm):
+        """手腕往下時手指水平要朝哪：points_cm（量測座標 cm，這個姿態要到的每一點）都解得出 IK 的朝向，依序要試的幾個（度）。
+        IK 用模擬的目標（加上高度補償：實機跟隨開著 moveit_bridge 補、關著任務管理補，都是一樣多）。都到不了丟 OUT_OF_RANGE。"""
+        ik, _, seeds, _ = self._kit(arm)
+        sim = [np.asarray(p, float) + [0.0, 0.0, self._offset_cm(arm) + rp.real_z_comp_cm(self.ready_cfg, p[0])]
+               for p in points_cm]
+        key = (arm, round(self.tilt, 1), tuple(tuple(np.round(p).astype(int)) for p in sim))
+        t0 = time.monotonic()
+        ok = self._yaw_cache.get(key)
+        if ok is None:
+            q = self.q_now()
+            s = ([q[arm]] if q is not None else []) + list(seeds)
+            ok = tg.find_yaws(ik, arm, [gp.from_meas(p, self.frames) for p in sim], self.tilt, s)
+            if len(self._yaw_cache) > 100:
+                self._yaw_cache.clear()
+            self._yaw_cache[key] = ok
+        yaws = tg.order_yaws(ok, pref=self.cfg.get('fingers'))
+        self.node.get_logger().info(
+            f'手腕往下 {self.tilt:g}°：{"左" if arm == "left" else "右"}手手指朝 {ok} 度到得了，依序試 {yaws}'
+            f'（算了 {time.monotonic() - t0:.1f} 秒）')
+        if not yaws:
+            raise TaskError(OUT_OF_RANGE, f'手腕往下 {self.tilt:g}° 時{"左" if arm == "left" else "右"}手到不了'
+                                          '（手指朝哪個方向都解不出來；角度改小，或藥瓶擺遠一點）')
+        return yaws
+
+    def move_pose(self, task, pos_cm, arm, yaw, what):
+        """掌心移到 pos_cm（量測座標 cm）、手腕往下 self.tilt 度、手指水平朝 yaw 度：/arm_ik_target（任意姿態），
+        先用 /arm_ik_arm 指定這隻手（做完改回 auto，同 pose_demo）。高度補償、arm_z_offset_cm 跟 move 一樣。回傳用的手。"""
+        from geometry_msgs.msg import PoseStamped
+        self.last_goal = (np.array(pos_cm, dtype=float), arm, what)
+        target = np.array(pos_cm, dtype=float) + [0.0, 0.0, self._offset_cm(arm) + self.sim_z_comp(pos_cm)]
+        p = gp.from_meas(target, self.frames)
+        msg = PoseStamped()
+        msg.header.frame_id = 'base_link'
+        msg.pose.position.x, msg.pose.position.y, msg.pose.position.z = (float(v) for v in p)
+        x, y, z, w = (float(v) for v in dp.quat(tg.tilted_R(arm, self.tilt, yaw)))
+        msg.pose.orientation.x, msg.pose.orientation.y, msg.pose.orientation.z, msg.pose.orientation.w = x, y, z, w
+
+        def publish():
+            self.pub_ik_mode.publish(String(data='full'))
+            self.pub_ik_arm.publish(String(data=arm))
+            task.sleep(0.3)        # 不同 topic 不保證順序：先讓 moveit_bridge 收到用哪隻手，再送目標
+            self.pub_target.publish(msg)
+        try:
+            res = self._send_and_wait(task, publish, what, cmd='move')
+        finally:
+            self.pub_ik_arm.publish(String(data='auto'))
+        return res.get('arm') or arm
+
+    def move_tilted(self, task, pos_cm, arm, yaws, what):
+        """依序試 yaws（tilt_yaws 排好的手指朝向），moveit_bridge 拒絕（到不了、會撞、找不到路）就換下一個。回傳用了哪個朝向。"""
+        errs = []
+        for yaw in yaws:
+            try:
+                self.move_pose(task, pos_cm, arm, yaw, f'{what}（手腕往下 {self.tilt:g}°、手指 {yaw:+.0f}°）')
+                return yaw
+            except TaskError as e:
+                if not any(r in e.detail for r in self.TILT_RETRY):
+                    raise
+                errs.append(e)
+        if len(errs) == 1:
+            raise errs[0]
+        raise TaskError(errs[-1].code, '｜'.join(e.detail for e in errs))
+
     def stand(self, task):
         """回站姿。via = path：照錄好的路線倒過來走（兩隻手一起）；不能用就交給 moveit_bridge（/arm_stand）。回傳說明。"""
         if self.ready_via == 'path':
@@ -619,10 +733,25 @@ class DryArmClient:
         self.stage_text = ''
         self.last_goal = None
         self.speed = float(cfg['grasp']['arm_speed'])
+        self.tilt = float(cfg['grasp'].get('tilt_deg') or 0.0)
+        self.tilt_extra = float(cfg['grasp'].get('tilt_extra_cm') or 0.0)
 
     def set_speed(self, speed=None):
         if speed is not None:
             self.speed = float(speed)
+
+    def set_tilt(self, deg):
+        self.tilt = float(deg)
+
+    def tilt_extra_cm(self, arm, size_m):
+        return self.tilt_extra if self.tilt > 0 else 0.0
+
+    def tilt_yaws(self, task, arm, points_cm):
+        return [0.0]
+
+    def move_tilted(self, task, pos_cm, arm, yaws, what):
+        self.move(task, pos_cm, 'top', arm, what)
+        return yaws[0]
 
     def sim_z_comp(self, pos_cm):
         return 0.0

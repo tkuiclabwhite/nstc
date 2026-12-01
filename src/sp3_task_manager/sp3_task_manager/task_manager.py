@@ -29,6 +29,7 @@ import os
 import threading
 import time
 
+import numpy as np
 import rclpy
 import yaml
 from ament_index_python.packages import get_package_prefix, get_package_share_directory
@@ -43,6 +44,7 @@ from std_msgs.msg import Bool, Float64, String
 
 from sp3_task_manager.adapters import LATCHED_QOS
 from sp3_task_manager import adapters, dry_run as dry_mod, goal as goal_mod, grasp_plan, try_cmd
+from sp3_task_manager.tilt_grasp import MAX_TILT
 from sp3_task_manager.arm_shape import ArmShape, real_ticks_converter
 from sp3_task_manager.errors import (ESTOP, GRASP_FAILED, OK, OUT_OF_RANGE, TIMEOUT,
                                      TaskError, code_text)
@@ -94,6 +96,7 @@ class TaskManager(Node):
         self._holding = None         # 上一個任務沒給放置點、藥瓶還在哪隻手上（ready／站姿不改那隻手的手勢）
         self._others = []            # 這次任務的其他藥瓶（場景用）
         self._test_cancel = False   # 網頁測試區按了取消
+        self._grasp_tilt = None      # 這次抓取用的手腕往下：(角度, 多抬幾 cm)；放置要用一樣的（藥瓶在手上的相對位置）
 
         # 執行中的任務要一邊等其他 topic，所以訂閱放另一個 callback group、用多執行緒 executor
         sub_group = MutuallyExclusiveCallbackGroup()
@@ -116,6 +119,7 @@ class TaskManager(Node):
         # 網頁測試區、座標顯示
         self.create_subscription(String, '/manip/test_cmd', self._test_cb, 10, callback_group=sub_group)
         self.create_subscription(Float64, '/manip/speed', self._speed_cb, 10, callback_group=sub_group)
+        self.create_subscription(Float64, '/manip/tilt', self._tilt_cb, 10, callback_group=sub_group)
         self.pub_test = self.create_publisher(String, '/manip/test_result', 10)
         self.pub_pose = self.create_publisher(String, '/manip/pose', 10)
         self._shape, self._ticks_to_q = self._load_fk()
@@ -141,6 +145,7 @@ class TaskManager(Node):
              'stage': self.stage, 'stage_name': STAGES[self.stage] if self.stage >= 0 else '',
              'last_error': self.last_error, 'feedback': self.feedback_text, 'last_message': self.last_message,
              'dry_run': [m for m in dry_mod.MODULES if m in self.dry_run], 'speed': self.arm.speed,
+             'tilt': self.arm.tilt,
              'stamp': time.time()}
         self.pub_status.publish(String(data=json.dumps(d, ensure_ascii=False)))
         if self._target is not None and time.monotonic() > self._target_until:
@@ -274,6 +279,19 @@ class TaskManager(Node):
         self.get_logger().info(f'手臂速度改成 {v:g}')
         self._publish_status()
 
+    def _tilt_cb(self, msg):
+        """手腕往下幾度（從上方抓時指尖往下，0 = 掌心正朝下）。執行中不改：預抓和抓取的姿態要一樣。"""
+        v = float(msg.data)
+        if not 0.0 <= v <= MAX_TILT:
+            self.get_logger().warn(f'手腕往下 {v:g}° 不在 0～{MAX_TILT:g}，不理它')
+            return
+        if self._busy:
+            self.get_logger().warn(f'手腕往下 {v:g}° 沒改：{self.task_id or "任務"} 還在執行（預抓和抓取的姿態要一樣），做完再改')
+            return
+        self.arm.set_tilt(v)
+        self.get_logger().info(f'手腕往下改成 {v:g}°（{"掌心正朝下" if v == 0 else "之後從上方抓都用這個角度"}）')
+        self._publish_status()
+
     # ------------------------------------------------------------------
     # 網頁測試區（不跑完整流程）：跟取放任務共用 _busy，同時只做一件事
     # ------------------------------------------------------------------
@@ -332,8 +350,12 @@ class TaskManager(Node):
                 tf = try_cmd.both_frames(c['pos_cm'], self.cfg)['table']
                 self._test_status(f'移到 桌面 右 {tf[0]}、前 {tf[1]}、上 {tf[2]}（{c["arm"]}、{c["approach"]}）')
                 self.arm.set_obstacles(self, grasp_plan.scene(self.cfg, []))
-                arm = self.arm.move(self, c['pos_cm'], c['approach'], c['arm'], '測試：移到指定點')
-                text = f'{arm} 手到了' + self._reach_note(c['pos_cm'], arm)
+                if c['approach'] == 'top' and self.arm.tilt > 0:
+                    arm, yaw, _ = self._tilted_move(c['pos_cm'], c['arm'], '測試：移到指定點')
+                    text = f'{arm} 手到了（手腕往下 {self.arm.tilt:g}°、手指 {yaw:+.0f}°）' + self._reach_note(c['pos_cm'], arm)
+                else:
+                    arm = self.arm.move(self, c['pos_cm'], c['approach'], c['arm'], '測試：移到指定點')
+                    text = f'{arm} 手到了' + self._reach_note(c['pos_cm'], arm)
             else:   # bottle
                 self._test_status(f'找 {c["cls"]}')
                 xyz, size, others = self.vision.locate(self, c['cls'])
@@ -343,9 +365,15 @@ class TaskManager(Node):
                 pos = try_cmd.above_bottle(xyz, size, c['above'], self.cfg['frames'])
                 self._test_status(f'移到 {c["cls"]} 瓶頂上方 {c["above"]:g} cm')
                 self.arm.set_obstacles(self, grasp_plan.scene(self.cfg, others))
-                arm = self.arm.move(self, pos, 'top', c['arm'], f'測試：移到 {c["cls"]} 上方')
-                text = f'{arm} 手到了 {c["cls"]} 瓶頂上方 {c["above"]:g} cm' + self._reach_note(
-                    grasp_plan.to_meas(xyz, self.cfg['frames']), arm)
+                if self.arm.tilt > 0:
+                    # 手腕往下：照手的外形多抬（同取放流程），上方 cm 填 palm_gap_cm（1）就是抓取時的姿勢
+                    arm, yaw, extra = self._tilted_move(pos, c['arm'], f'測試：移到 {c["cls"]} 上方', size=size)
+                    text = (f'{arm} 手到了 {c["cls"]} 瓶頂上方 {c["above"]:g} + {extra:.1f} cm'
+                            f'（手腕往下 {self.arm.tilt:g}°、手指 {yaw:+.0f}°）')
+                else:
+                    arm = self.arm.move(self, pos, 'top', c['arm'], f'測試：移到 {c["cls"]} 上方')
+                    text = f'{arm} 手到了 {c["cls"]} 瓶頂上方 {c["above"]:g} cm'
+                text += self._reach_note(grasp_plan.to_meas(xyz, self.cfg['frames']), arm)
             ok = True
             self.state = 'IDLE'
         except Canceled:
@@ -366,6 +394,27 @@ class TaskManager(Node):
                 self._busy = False
             self._test_result(c, ok, text)
             self._publish_status()
+
+    def _tilted_move(self, pos_cm, arm_choice, what, size=None):
+        """測試區：手腕往下（self.arm.tilt）移到 pos_cm（量測座標 cm）。size（藥瓶）有給就照手的外形多抬（同取放流程）。
+        auto 時照 arm_order、可及範圍表一隻一隻試（手指朝向要知道是哪隻手才算得出來）。回傳 (手, 手指朝向, 多抬幾 cm)。"""
+        order = grasp_plan.arm_order(arm_choice, pos_cm)
+        if arm_choice == 'auto':
+            order = [a for a in order if a in grasp_plan.reachable_arms(pos_cm, self.cfg)] or order
+        errs = []
+        for a in order:
+            extra = self.arm.tilt_extra_cm(a, size) if size is not None else 0.0
+            p = np.asarray(pos_cm, float) + [0.0, 0.0, extra]
+            try:
+                yaw = self.arm.move_tilted(self, p, a, self.arm.tilt_yaws(self, a, [p]), what)
+                return a, yaw, extra
+            except TaskError as e:
+                if e.code not in SWITCH_ARM:
+                    raise
+                errs.append((a, e))
+        if len(errs) == 1:
+            raise errs[0][1]
+        raise TaskError(errs[0][1].code, '｜'.join(f'{"左" if a == "left" else "右"}手：{e.detail}' for a, e in errs))
 
     def _reach_note(self, pos_cm, arm):
         """workspace 表（設定檔的可及範圍）算不算得到：測試時順便驗證表對不對。"""
@@ -447,16 +496,32 @@ class TaskManager(Node):
             tgt = self.cfg['place_targets'][g.place_target]
             approach = tgt.get('approach', 'top')
             above, place = grasp_plan.place_poses(tgt, gc, size, approach)
+            tilted = self._grasp_tilt is not None and approach == 'top'
+            if tilted:
+                # 抓的時候手腕往下：藥瓶在手上的相對位置一樣（掌心在瓶頂上方多抬 extra），放下也用同一個角度（瓶子才會直立）；
+                # 手指水平朝向可以不一樣（藥瓶對垂直軸對稱），照放置點重新挑
+                extra = np.array([0.0, 0.0, self._grasp_tilt[1]])
+                above, place = above + extra, place + extra
+                yaws = self.arm.tilt_yaws(self, poses.arm, [place, above])
             self._feedback(5, 0, f'移到 {g.place_target} 上方')
-            self.arm.move(self, above, approach, poses.arm, '移到放置點上方')
+            if tilted:
+                yaw = self.arm.move_tilted(self, above, poses.arm, yaws, '移到放置點上方')
+            else:
+                self.arm.move(self, above, approach, poses.arm, '移到放置點上方')
             # 放下那一步桌子上方的加厚暫時改小：實機跟隨開著時 moveit_bridge 也檢查實機的位置（比模擬低 0.17 × 前），
             # 實機瓶底離桌 place_gap_cm（1）一定在加厚（3）裡面（2026-11-19 實機三次都 collision）。抬起後改回來
             self.arm.set_obstacles(self, grasp_plan.scene(self.cfg, self._others,
                                                           table_top_margin_cm=gc['place_table_margin_cm']))
-            self.arm.move(self, place, approach, poses.arm, '放下')
+            if tilted:
+                self.arm.move_tilted(self, place, poses.arm, [yaw], '放下')
+            else:
+                self.arm.move(self, place, approach, poses.arm, '放下')
             self.hand.open(self, poses.arm)
             self.arm.detach(self)
-            self.arm.move(self, above, approach, poses.arm, '放下後抬起')
+            if tilted:
+                self.arm.move_tilted(self, above, poses.arm, [yaw], '放下後抬起')
+            else:
+                self.arm.move(self, above, approach, poses.arm, '放下後抬起')
             self.arm.set_obstacles(self, grasp_plan.scene(self.cfg, self._others))
 
         self._feedback(6, 0, '回預備姿勢')      # 任務之間停在 ready，收工才按 Stand
@@ -497,21 +562,37 @@ class TaskManager(Node):
         # 就送 auto 讓 moveit_bridge 依 IK、碰撞挑，不一樣（side）才由這裡照左右依序試
         cands = [a for a in grasp_plan.arm_order(g.arm, center) if a in reachable]
         plans = {a: grasp_plan.plan(center, size, a, self.cfg['grasp']) for a in cands}
-        if len(cands) == 2 and grasp_plan.same_poses(plans['right'], plans['left']):
+        # 手腕往下（傾斜夾取，2026-12-01，只用在從上方抓）：姿態要指定是哪隻手，所以不交給 moveit_bridge 選手；
+        # 掌心照手的外形多抬（tilt_grasp.py），手指水平朝向挑到得了的
+        tilt = self.arm.tilt if self.cfg['grasp']['approach'] == 'top' else 0.0
+        extras = {}
+        if tilt > 0:
+            extras = {a: self.arm.tilt_extra_cm(a, size) for a in cands}
+            plans = {a: grasp_plan.raised(p, extras[a]) for a, p in plans.items()}
+            tries = [(a, [a]) for a in cands]
+        elif len(cands) == 2 and grasp_plan.same_poses(plans['right'], plans['left']):
             tries = [('auto', cands)]
         else:
             tries = [(a, [a]) for a in cands]
 
-        err = None
+        err, yaw = None, None
+        self._grasp_tilt = None
         for choice, hands in tries:
-            self._feedback(2, retry, f'{"、".join(hands)} 手開掌、{choice} 移到預抓位置')
+            self._feedback(2, retry, f'{"、".join(hands)} 手開掌、{choice} 移到預抓位置'
+                                     + (f'（手腕往下 {tilt:g}°、掌心多抬 {extras[choice]:.1f} cm）' if tilt > 0 else ''))
             try:
                 for h in hands:
                     self.hand.open(self, h)
                     if h == self._holding:      # 上一個任務留在手上的藥瓶在這裡放掉了
                         self._holding = None
-                arm = self.arm.move(self, plans[hands[0]].pregrasp, plans[hands[0]].approach,
-                                    choice, '移到預抓位置')
+                if tilt > 0:
+                    p = plans[choice]
+                    yaws = self.arm.tilt_yaws(self, choice, [p.grasp, p.pregrasp, p.lift])
+                    yaw = self.arm.move_tilted(self, p.pregrasp, choice, yaws, '移到預抓位置')
+                    arm = choice
+                else:
+                    arm = self.arm.move(self, plans[hands[0]].pregrasp, plans[hands[0]].approach,
+                                        choice, '移到預抓位置')
                 break
             except TaskError as e:
                 if e.code not in SWITCH_ARM:
@@ -522,13 +603,24 @@ class TaskManager(Node):
 
         poses = plans[arm]
         self._arm_used = arm
-        self._feedback(3, retry, f'{arm} 手靠近並夾持')
-        self.arm.move(self, poses.grasp, poses.approach, arm, '移到抓取位置')
+        self._feedback(3, retry, f'{arm} 手靠近並夾持' + (f'（手腕往下 {tilt:g}°、手指 {yaw:+.0f}°）' if tilt > 0 else ''))
+        if tilt > 0:
+            # 手腕往下時手指最低處離桌比較近（45°、矮的藥瓶約 3 cm，桌子上方加厚也是 3）：夾取這一步加厚暫時改小（同放下），抬起後改回
+            self.arm.set_obstacles(self, grasp_plan.scene(
+                self.cfg, others, table_top_margin_cm=self.cfg['grasp']['place_table_margin_cm']))
+            self.arm.move_tilted(self, poses.grasp, arm, [yaw], '移到抓取位置')
+        else:
+            self.arm.move(self, poses.grasp, poses.approach, arm, '移到抓取位置')
         self.hand.grip(self, arm)
         self.arm.attach(self, arm, grasp_plan.held_obstacle(xyz, size))   # 之後的移動會算手上的藥瓶
 
         self._feedback(4, retry, f'抬起 {self.cfg["grasp"]["lift_cm"]:g} cm 確認夾住')
-        self.arm.move(self, poses.lift, poses.approach, arm, '抬起')
+        if tilt > 0:
+            self.arm.move_tilted(self, poses.lift, arm, [yaw], '抬起')
+            self.arm.set_obstacles(self, grasp_plan.scene(self.cfg, others))
+            self._grasp_tilt = (tilt, extras[arm])
+        else:
+            self.arm.move(self, poses.lift, poses.approach, arm, '抬起')
         self.hand.holding(self, arm)
         return poses, size
 

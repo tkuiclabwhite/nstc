@@ -137,6 +137,12 @@ def plan(center, size_m, arm, grasp_cfg):
     return GraspPoses(arm, approach, center, pregrasp, grasp, lift)
 
 
+def raised(poses, dz_cm):
+    """預抓、抓取、抬起都往上 dz_cm（手腕往下時掌心要多抬的，見 tilt_grasp.py）。回傳新的 GraspPoses。"""
+    up = np.array([0.0, 0.0, float(dz_cm)])
+    return GraspPoses(poses.arm, poses.approach, poses.center, poses.pregrasp + up, poses.grasp + up, poses.lift + up)
+
+
 def dry_bottles(cfg):
     """設定檔 dry_run.bottles → {類別: (中心 base_link m, (直徑, 直徑, 高) m)}，格式同 /bottle_detections_3d。"""
     out = {}
