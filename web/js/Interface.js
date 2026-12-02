@@ -1364,6 +1364,21 @@ function HeadCenter()
   document.getElementById('label').innerHTML = "Head -> " + HEAD_CENTER_POS;
 }
 
+// Head 2048 的可按狀態跟 stand 同步：未連線、執行 / 站立中都一起鎖住。
+// stand 的 disabled 散在上面十幾個地方設定，這裡直接監看它，不用每處都加一行。
+(function () {
+  function init() {
+    var stand = document.getElementById('standButton');
+    var head = document.getElementById('headCenterButton');
+    if (!stand || !head) return;
+    function sync() { head.disabled = stand.disabled; }
+    sync();
+    new MutationObserver(sync).observe(stand, { attributes: true, attributeFilter: ['disabled'] });
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
+})();
+
 function resetfunction()
 {
   document.getElementById('label').innerHTML = "";
@@ -1442,7 +1457,7 @@ function addreduce(value)
           break;
         case "resetmotor":
           var value = Number(document.getElementById('RelativePositionTable').getElementsByTagName('div')[n+1].getElementsByClassName('textbox')[resetID].value);
-          document.getElementById('RelativePositionTable').getElementsByTagName('div')[n+1].getElementsByClassName('textbox')[resetID].value = 2048;
+          document.getElementById('RelativePositionTable').getElementsByTagName('div')[n+1].getElementsByClassName('textbox')[resetID].value = 0; // 相對量歸零（原本填 2048，X 馬達等於多轉 180°）
           break;
         default:
           var getvalue = Number(document.getElementById('addvalue').value);
@@ -1511,7 +1526,7 @@ function addreduce(value)
           break;
         case "resetmotor":
           var value = Number(document.getElementById('AbsolutePositionTable').getElementsByTagName('div')[n+1].getElementsByClassName('textbox')[resetID].value);
-          document.getElementById('AbsolutePositionTable').getElementsByTagName('div')[n+1].getElementsByClassName('textbox')[resetID].value = 2048;
+          document.getElementById('AbsolutePositionTable').getElementsByTagName('div')[n+1].getElementsByClassName('textbox')[resetID].value = motorCenter(Number(resetID)); // 回該型號中心（X 2048、PRO 0）
           break;
         default:
           var getvalue = Number(document.getElementById('addvalue').value);
@@ -1679,29 +1694,58 @@ function Merge(){
   }
 }
 
-function Position(){
-  var xp = document.getElementById("X_series_position").value;
-  var prop = Math.round(xp * 74.175824175824);
-  document.getElementById("Pro_series_position").value = prop;
+// ---- 馬達刻度換算（X / H42 / H54）----
+// 規格來自 js/motor_spec.js；沒載入時用同樣的數字當備援。
+// 位置是「轉同樣角度要幾刻度」，速度是「同樣 rpm 要填多少」。
+// 欄位 id：X_series_*、Pro_series_*（= H42）、H54_series_*（新）
+function _convFactor(kind, key) {
+  var S = window.MOTOR_SPEC;
+  if (S) return kind === 'pos' ? S.posFactor(key) : S.speedFactor(key);
+  var tpr = { H42: 303750, H54: 501923 }, unit = { H42: 0.00329218, H54: 0.00199234 };
+  return kind === 'pos' ? tpr[key] / 4096 : 0.229 / unit[key];
+}
+function _convSet(id, v) { var el = document.getElementById(id); if (el) el.value = v; }
+function _convGet(id) { var el = document.getElementById(id); return el ? Number(el.value) : NaN; }
+function _convFromX(kind) {
+  var pre = kind === 'pos' ? 'position' : 'speed';
+  var x = _convGet('X_series_' + pre);
+  if (isNaN(x)) return;
+  _convSet('Pro_series_' + pre, Math.round(x * _convFactor(kind, 'H42')));
+  _convSet('H54_series_' + pre, Math.round(x * _convFactor(kind, 'H54')));
+}
+function _convFromPro(kind, key, id) {
+  var pre = kind === 'pos' ? 'position' : 'speed';
+  var v = _convGet(id);
+  if (isNaN(v)) return;
+  var x = v / _convFactor(kind, key);
+  _convSet('X_series_' + pre, Math.round(x));
+  // 另一種 PRO 直接由原值換算，不經過四捨五入後的 X，避免誤差放大
+  var other = key === 'H42' ? 'H54' : 'H42';
+  _convSet((other === 'H42' ? 'Pro' : 'H54') + '_series_' + pre, Math.round(x * _convFactor(kind, other)));
 }
 
-function PositionReverse(){
-  var prop = document.getElementById("Pro_series_position").value;
-  var xp = Math.round(prop / 74.175824175824);
-  document.getElementById("X_series_position").value = xp;
-}
+function Position(){ _convFromX('pos'); }
+function PositionReverse(){ _convFromPro('pos', 'H42', 'Pro_series_position'); }
+function PositionH54Reverse(){ _convFromPro('pos', 'H54', 'H54_series_position'); }
 
-function Speed(){
-  var xs = document.getElementById("X_series_speed").value;
-  var pros = Math.round(xs * 69.558772606601);
-  document.getElementById("Pro_series_speed").value = pros;
-}
+function Speed(){ _convFromX('spd'); }
+function SpeedReverse(){ _convFromPro('spd', 'H42', 'Pro_series_speed'); }
+function SpeedH54Reverse(){ _convFromPro('spd', 'H54', 'H54_series_speed'); }
 
-function SpeedReverse(){
-  var pros = document.getElementById("Pro_series_speed").value;
-  var xs = Math.round(pros / 69.558772606601);
-  document.getElementById("X_series_speed").value = xs;
+// ---- 依馬達型號取預設值（InterfaceTable.js 也會用）----
+// 型號規格來自 js/motor_spec.js；沒載入時用同樣的配置當備援。
+function _motorModel(id) {
+  if (window.MOTOR_SPEC) return MOTOR_SPEC.model(id);
+  if ([16, 19, 22, 25].indexOf(id) >= 0) return { series: 'PRO', center: 0, rpmPerUnit: 0.00199234 };   // H54-100-S500-R
+  if (id >= 16 && id <= 27)               return { series: 'PRO', center: 0, rpmPerUnit: 0.00329218 };   // H42-20-S300-R
+  return { series: 'X', center: 2048, rpmPerUnit: 0.229 };                                              // XM540 / XM430
 }
+// 該型號的中心刻度（X 2048、PRO 0）
+function motorCenter(id) { return _motorModel(id).center; }
+// 轉速 rpm → 該型號的速度數值
+function motorSpeedForRpm(id, rpm) { return Math.round(rpm / _motorModel(id).rpmPerUnit); }
+// 跟 X 系列速度 xSpeed 同樣轉速時，該型號要填的數值
+function motorSpeedLikeX(id, xSpeed) { return motorSpeedForRpm(id, xSpeed * 0.229); }
 
 // 全域變數記住狀態
 const TOTAL_MOTORS = 30;   // 全身馬達數，總開關以「全部都開」為開啟狀態
@@ -1786,6 +1830,7 @@ function Update_Motor_Input_Values(motorValues) {
             let currentVal = motorValues[motor.id - 1]; 
             if (currentVal === undefined) return; // 這筆訊息沒有這顆，保留原值
             let inputField = document.getElementById('motor_val_' + motor.id);
+            if (inputField) inputField.dataset.live = '1'; // 收到過回授（PRO 中心是 0，不能用「不為 0」判斷）
 
             if (inputField) {
                 // 如果使用者正在裡面打字，暫停自動更新以免干擾

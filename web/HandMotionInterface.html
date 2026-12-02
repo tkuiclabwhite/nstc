@@ -9,6 +9,7 @@
     <script src="./js/config.js"></script>
     <script src="./js/nav.js"></script>
     <script src="./js/hand_presets.js"></script>
+    <script src="./js/hand_figure.js" defer></script>
     <script type="text/javascript" src="./js/roslib/eventemitter2.min.js"></script>
     <script type="text/javascript" src="./js/roslib/roslib.min.js"></script>
 
@@ -224,7 +225,7 @@
                         門檻&nbsp;<input type="text" id="hm-stopth" value="250"
                                style="width:50px;"
                                title="0~10200（五指矩陣 40 格的總和）。空載實測是 0。
-輕觸 50~150／輕握 200~400／紮實 600~1000">
+輕觸 50／輕握 100／紮實 200">
                         步長&nbsp;<input type="text" id="hm-stopstep" value="4"
                                style="width:40px;"
                                title="每個控制週期（1/30 秒）往內收幾刻度，3 ~ 60。越小越輕柔">
@@ -332,6 +333,11 @@
         </div>
 
         <div id="rightarea">
+            <!-- 手部圖：官方 URDF 渲染（左手在左、右手在右，跟下面「目前刻度」同順序），標籤由 js/hand_figure.js 加上 -->
+            <div id="hm-handpic" class="hand-figure" style="background-color: rgba(46, 58, 61, 0.637); padding: 8px;
+                        border-radius: 5px; margin-bottom: 10px;">
+                <img class="hand-photo" src="./picture/hand_o6.png" alt="Linker Hand O6（左手 / 右手）">
+            </div>
             <div style="background-color: rgba(46, 58, 61, 0.637); padding: 8px;
                         border-radius: 5px; margin-bottom: 10px;">
                 <div align="center" style="font-weight:bold; margin-bottom:6px;">
@@ -421,10 +427,24 @@
         ros.on('error', function () { setConn(false); });
         ros.on('close', function () { setConn(false); });
 
+        // 沒連線時按鈕全部鎖住、連上才解開（跟全身那頁一樣；2026-11-25 新舊版一起加）
+        var connOk = false;
         function setConn(ok) {
+            connOk = !!ok;
             el('connected').style.display = ok ? 'inline' : 'none';
             if (!ok) {
                 document.body.style.backgroundImage = 'url(./picture/Gray_Background.jpg)';
+            }
+            lockForConn();
+        }
+        // 表單裡的按鈕（Enter Address 是 <button>，不受影響）。
+        // Undo / Redo / Clear History 連上之後交給 renderHistory 依歷史決定
+        var HIST_IDS = ['undoButton', 'redoButton', 'clearHistoryButton'];
+        function lockForConn() {
+            var bs = document.querySelectorAll('#childform input[type=button]');
+            for (var i = 0; i < bs.length; i++) {
+                if (HIST_IDS.indexOf(bs[i].id) >= 0) { if (!connOk) bs[i].disabled = true; continue; }
+                bs[i].disabled = !connOk;
             }
         }
 
@@ -520,9 +540,9 @@
 
         function renderHistory(h) {
             var past = (h && h.past) || [], future = (h && h.future) || [];
-            el('undoButton').disabled = !past.length;
-            el('redoButton').disabled = !future.length;
-            el('clearHistoryButton').disabled = !(past.length || future.length);
+            el('undoButton').disabled = !connOk || !past.length;
+            el('redoButton').disabled = !connOk || !future.length;
+            el('clearHistoryButton').disabled = !connOk || !(past.length || future.length);
             var out = '';
             if (!past.length && !future.length) {
                 out = '<div class="hp-empty">empty</div>';
@@ -864,7 +884,7 @@
             if (lockTimer) { clearTimeout(lockTimer); lockTimer = null; }
             LOCK_IDS.forEach(function (id) {
                 var e = el(id);
-                if (e) e.disabled = false;
+                if (e) e.disabled = !connOk;      // 沒連線就維持鎖住
             });
         }
 
@@ -1454,6 +1474,7 @@
             buildLive();
             wireSaveModal();
             renderHistory(null);
+            lockForConn();
         });
     </script>
 </body>

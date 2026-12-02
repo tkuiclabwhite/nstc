@@ -218,14 +218,16 @@ def fingers_R(arm, a, kind):
     return np.column_stack([a, np.cross(z, a), z])
 
 
-def hand_in_palm(shape, arm, joints, seed=0):
-    """手（最後一軸之後、跟手掌一起動的 link：手腕最後一節、手掌、伸直的手指）的頂點，手掌座標（原點 = 掌心點，
+def hand_in_palm(shape, arm, joints, seed=0, finger_q=None):
+    """手（最後一軸之後、跟手掌一起動的 link：手腕最後一節、手掌、手指）的頂點，手掌座標（原點 = 掌心點，
     軸 = 手掌 link 的軸：+X 掌心朝向、+Z 手指）。shape = arm_shape.ArmShape（要讀 STL）。
-    用兩組隨機關節角找「相對手掌 link 不動」的 link。"""
+    finger_q = 手指關節角（tilt_grasp.finger_q），沒給 = 手指伸直。用兩組隨機關節角找「相對手掌 link 不動」的 link。"""
     from sp3_task_manager.arm_shape import ARM_PREFIX, HAND_BASE, TOOL_OFFSET
     rng = np.random.default_rng(seed)
     qa = dict(zip(joints, rng.uniform(-1.5, 1.5, len(joints))))
     qb = dict(zip(joints, rng.uniform(-1.5, 1.5, len(joints))))
+    qa.update(finger_q or {})
+    qb.update(finger_q or {})
     hb = HAND_BASE[arm]
 
     def rel(link, q):

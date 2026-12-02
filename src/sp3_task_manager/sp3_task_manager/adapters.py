@@ -145,9 +145,17 @@ class ArmClient:
         # 手腕往下（傾斜夾取，2026-12-01，見 tilt_grasp.py）：從上方抓時指尖往下幾度。網頁 /manip/tilt 可以改，
         # 重開任務管理回到設定檔 grasp.tilt_deg。不是 0 時抓取、放置改送 /arm_ik_target（任意姿態），/arm_move 只有固定方向
         self.tilt = float(self.cfg.get('tilt_deg') or 0.0)
+        # 放下回正（2026-12-02）：放藥瓶時手腕往下的角度 = 抓的角度 − 這個（最低 0）。網頁 /manip/untilt 可以改，
+        # 重開任務管理回到設定檔 grasp.place_untilt_deg
+        self.place_untilt = float(self.cfg.get('place_untilt_deg') or 0.0)
         self._tilt_kit = None      # {手: (ik, 關節名, IK 起點, 手的外形)}：第一次用到才讀（要讀 STL）
         self._yaw_cache = {}       # (手, 角度, 目標四捨五入到 cm) → 到得了的朝向：同一個位置再測不用再算（.200 上一次 0.5～1 秒）
         self._extra_cache = {}     # (手, 角度, 藥瓶尺寸) → 照手的外形算的多抬幾 cm（.200 上一次 0.5～0.9 秒）
+        self._open_hand = {}       # 手：張開手勢（hand.open_pos）的手外形，放開藥瓶後抬多高用
+        self.open_pos = (cfg.get('hand') or {}).get('open_pos')
+        # 抓取中心（2026-12-02，見 tilt_grasp.py）：從上方抓時水平改成抓取中心對準瓶子（掌心往回退）。設定檔 grasp.grip_center_cm
+        # [往掌心外, 往大拇指側, 沿手指] cm，全 0 或沒寫 = 掌心點對準（原本的做法）。有設定時 0° 也走 /arm_ik_target（手指方向要知道）
+        self.grip_cm = self.cfg.get('grip_center_cm')
         from geometry_msgs.msg import PoseStamped
         self.pub_target = node.create_publisher(PoseStamped, '/arm_ik_target', 10)
         self.pub_ik_arm = node.create_publisher(String, '/arm_ik_arm', 10)
@@ -414,6 +422,17 @@ class ArmClient:
     def set_tilt(self, deg):
         self.tilt = float(deg)
 
+    def set_untilt(self, deg):
+        self.place_untilt = float(deg)
+
+    def grip_m(self, arm):
+        """抓取中心（這隻手的手掌座標 m），沒設定回 None。"""
+        return tg.grip_vec(arm, self.grip_cm)
+
+    def pose_mode(self):
+        """從上方抓要不要走 /arm_ik_target（任務管理挑手指方向）：手腕往下、或有設定抓取中心（掌心要依手指方向往回退）。"""
+        return self.tilt > 0 or tg.grip_vec('right', self.grip_cm) is not None
+
     def _kit(self, arm):
         if self._tilt_kit is None:
             from ament_index_python.packages import get_package_prefix, get_package_share_directory
@@ -421,6 +440,7 @@ class ArmClient:
             lib, urdf, lim = tg.default_paths(get_package_prefix, get_package_share_directory)
             shape = ArmShape(urdf, get_package_share_directory, meshes=True)
             kit = {}
+            self._tilt_shape = shape
             for a in rp.ARMS:
                 ik, joints, seeds = tg.load_kinematics(a, lib, urdf, lim)
                 kit[a] = (ik, joints, seeds, dp.hand_in_palm(shape, a, joints))
@@ -428,58 +448,105 @@ class ArmClient:
         return self._tilt_kit[arm]
 
     def tilt_extra_cm(self, arm, size_m):
-        """手腕往下時掌心要比 0° 多抬多少（cm）：照手的外形算的（tilt_grasp.extra_height_m）+ 設定檔 grasp.tilt_extra_cm
-        （實測微調）。size_m = 藥瓶 (直徑, 直徑, 高)。0° 回 0。"""
-        if self.tilt <= 0:
+        """掌心要比「0° 掌心對準瓶子」多抬多少（cm）：照手的外形算的（tilt_grasp.extra_height_m，手腕往下、抓取中心對準
+        都算在內）+ 設定檔 grasp.tilt_extra_cm（手腕往下時的實測微調，0° 不加）。size_m = 藥瓶 (直徑, 直徑, 高)。"""
+        grip = self.grip_m(arm)
+        if self.tilt <= 0 and grip is None:
             return 0.0
-        key = (arm, round(self.tilt, 1), tuple(round(float(v), 4) for v in size_m))
+        key = (arm, round(self.tilt, 1), tuple(round(float(v), 4) for v in size_m),
+               None if grip is None else tuple(np.round(grip, 4)))
         geo = self._extra_cache.get(key)
         if geo is None:
-            geo = tg.extra_height_m(self._kit(arm)[3], arm, self.tilt, size_m) * 100.0
+            geo = tg.extra_height_m(self._kit(arm)[3], arm, self.tilt, size_m, grip_m=grip) * 100.0
             if len(self._extra_cache) > 100:
                 self._extra_cache.clear()
             self._extra_cache[key] = geo
-        return geo + float(self.cfg.get('tilt_extra_cm') or 0.0)
+        return geo + (float(self.cfg.get('tilt_extra_cm') or 0.0) if self.tilt > 0 else 0.0)
+
+    def clear_top_cm(self, arm, tilt, size_m, gap_cm):
+        """抓取中心（有設定時；沒有 = 掌心點）在藥瓶軸心正上方、手腕往下 tilt 度時，手（張開手勢 hand.open_pos，
+        大拇指橫擺過來比伸直低約 4 cm）離藥瓶 gap_cm，掌心要在瓶頂上方多高（cm）。放開藥瓶後抬起用（tilt_grasp.standoff_top_m）。"""
+        grip = self.grip_m(arm)
+        key = ('clear', arm, round(float(tilt), 1), tuple(round(float(v), 4) for v in size_m), round(float(gap_cm), 2),
+               None if grip is None else tuple(np.round(grip, 4)),
+               None if self.open_pos is None else tuple(self.open_pos))
+        v = self._extra_cache.get(key)
+        if v is None:
+            hand = self._open_hand.get(arm)
+            if hand is None:
+                joints = self._kit(arm)[1]
+                hand = dp.hand_in_palm(self._tilt_shape, arm, joints, finger_q=tg.finger_q(arm, self.open_pos))
+                self._open_hand[arm] = hand
+            v = tg.standoff_top_m(hand, arm, float(tilt), size_m, float(gap_cm) / 100.0, grip) * 100.0
+            if len(self._extra_cache) > 100:
+                self._extra_cache.clear()
+            self._extra_cache[key] = v
+        return v
 
     def _offset_cm(self, arm):
         return float((self.cfg.get('arm_z_offset_cm') or {}).get(arm, 0.0))
 
-    def tilt_yaws(self, task, arm, points_cm):
-        """手腕往下時手指水平要朝哪：points_cm（量測座標 cm，這個姿態要到的每一點）都解得出 IK 的朝向，依序要試的幾個（度）。
-        IK 用模擬的目標（加上高度補償：實機跟隨開著 moveit_bridge 補、關著任務管理補，都是一樣多）。都到不了丟 OUT_OF_RANGE。"""
+    def tilt_yaws(self, task, arm, points_cm, route=None, tilt=None):
+        """手腕往下（tilt 度，沒給 = self.tilt）時手指水平要朝哪：points_cm（量測座標 cm，這個姿態要到的每一點）都解得出 IK 的朝向，依序要試的幾個（度）。
+        IK 用模擬的目標（加上高度補償：實機跟隨開著 moveit_bridge 補、關著任務管理補，都是一樣多）。
+        route = 移動順序（points_cm 的索引，第一個從遠處過來）：有給就照 moveit_bridge 的走法模擬（最後 10 cm 直線靠近、
+        之後微調，tilt_grasp.choose_yaws），只送 bridge 做得到的朝向（被拒絕一次要 7～9 秒）。
+        都到不了、或 bridge 一定會拒絕，丟 OUT_OF_RANGE。"""
+        tilt = self.tilt if tilt is None else float(tilt)
         ik, _, seeds, _ = self._kit(arm)
         sim = [np.asarray(p, float) + [0.0, 0.0, self._offset_cm(arm) + rp.real_z_comp_cm(self.ready_cfg, p[0])]
                for p in points_cm]
-        key = (arm, round(self.tilt, 1), tuple(tuple(np.round(p).astype(int)) for p in sim))
+        sim_m = [gp.from_meas(p, self.frames) for p in sim]
+        grip = self.grip_m(arm)
+        key = (arm, round(tilt, 1), tuple(tuple(np.round(p).astype(int)) for p in sim),
+               tuple(route) if route is not None else None, None if grip is None else tuple(np.round(grip, 4)))
         t0 = time.monotonic()
-        ok = self._yaw_cache.get(key)
-        if ok is None:
-            q = self.q_now()
+        hit = self._yaw_cache.get(key)
+        q = self.q_now()
+        if hit is None:
             s = ([q[arm]] if q is not None else []) + list(seeds)
-            ok = tg.find_yaws(ik, arm, [gp.from_meas(p, self.frames) for p in sim], self.tilt, s)
+            hit = tg.choose_yaws(ik, arm, sim_m, tilt, s, route=route, pref=self.cfg.get('fingers'), grip_m=grip)
             if len(self._yaw_cache) > 100:
                 self._yaw_cache.clear()
-            self._yaw_cache[key] = ok
-        yaws = tg.order_yaws(ok, pref=self.cfg.get('fingers'))
+            self._yaw_cache[key] = hit
+        good, plain = hit
+        side = '左' if arm == 'left' else '右'
+        note = ''
+        yaws = good
+        if route is not None and plain and not good:
+            # 手已經在第一點旁邊：bridge 會微調（直接轉過去），不走直線靠近 → 照只看終點的順序試
+            reach = tg.PRE_DIST + (0.0 if grip is None else float(np.linalg.norm(grip)))    # 目標是抓取中心時掌心會往回退
+            near = q is not None and np.linalg.norm(ik(q[arm])[:3, 3] - sim_m[route[0]]) <= reach
+            if near:
+                yaws, note = plain, '；最後 10 cm 直線靠近都不行，但手就在旁邊（bridge 會直接轉過去），照只看終點的順序試'
         self.node.get_logger().info(
-            f'手腕往下 {self.tilt:g}°：{"左" if arm == "left" else "右"}手手指朝 {ok} 度到得了，依序試 {yaws}'
-            f'（算了 {time.monotonic() - t0:.1f} 秒）')
+            f'手腕往下 {tilt:g}°：{side}手只看終點先試 {plain}'
+            + (f'，照 bridge 走法檢查後 {good}' if route is not None else '')
+            + f'{note}（算了 {time.monotonic() - t0:.1f} 秒）')
+        if not plain:
+            raise TaskError(OUT_OF_RANGE, f'手腕往下 {tilt:g}° 時{side}手到不了（手指朝哪個方向都解不出來；'
+                                          + ('角度改小，或' if tilt > 0 else '') + '藥瓶換個位置）')
         if not yaws:
-            raise TaskError(OUT_OF_RANGE, f'手腕往下 {self.tilt:g}° 時{"左" if arm == "left" else "右"}手到不了'
-                                          '（手指朝哪個方向都解不出來；角度改小，或藥瓶擺遠一點）')
+            raise TaskError(OUT_OF_RANGE, f'手腕往下 {tilt:g}° 時{side}手終點到得了，但 moveit_bridge 最後 '
+                                          f'{tg.PRE_DIST * 100:.0f} cm 直線靠近時手指朝哪個方向都會碰到關節極限'
+                                          '（角度改小，或目標抬高、換個位置）')
         return yaws
 
-    def move_pose(self, task, pos_cm, arm, yaw, what):
-        """掌心移到 pos_cm（量測座標 cm）、手腕往下 self.tilt 度、手指水平朝 yaw 度：/arm_ik_target（任意姿態），
+    def move_pose(self, task, pos_cm, arm, yaw, what, tilt=None):
+        """掌心移到 pos_cm（量測座標 cm）、手腕往下 tilt 度（沒給 = self.tilt）、手指水平朝 yaw 度：/arm_ik_target（任意姿態），
         先用 /arm_ik_arm 指定這隻手（做完改回 auto，同 pose_demo）。高度補償、arm_z_offset_cm 跟 move 一樣。回傳用的手。"""
         from geometry_msgs.msg import PoseStamped
+        tilt = self.tilt if tilt is None else float(tilt)
         self.last_goal = (np.array(pos_cm, dtype=float), arm, what)
-        target = np.array(pos_cm, dtype=float) + [0.0, 0.0, self._offset_cm(arm) + self.sim_z_comp(pos_cm)]
-        p = gp.from_meas(target, self.frames)
+        target = np.array(pos_cm, dtype=float) + [0.0, 0.0, self._offset_cm(arm)]
+        # pos_cm 的水平 = 抓取中心要對準的位置（有設定時），掌心依手指方向往回退；高度是掌心高度。
+        # 高度補償照掌心的位置算（moveit_bridge 也是看掌心的「前」）
+        pm = gp.to_meas(tg.palm_target(gp.from_meas(target, self.frames), arm, tilt, yaw, self.grip_m(arm)), self.frames)
+        p = gp.from_meas(pm + [0.0, 0.0, self.sim_z_comp(pm)], self.frames)
         msg = PoseStamped()
         msg.header.frame_id = 'base_link'
         msg.pose.position.x, msg.pose.position.y, msg.pose.position.z = (float(v) for v in p)
-        x, y, z, w = (float(v) for v in dp.quat(tg.tilted_R(arm, self.tilt, yaw)))
+        x, y, z, w = (float(v) for v in dp.quat(tg.tilted_R(arm, tilt, yaw)))
         msg.pose.orientation.x, msg.pose.orientation.y, msg.pose.orientation.z, msg.pose.orientation.w = x, y, z, w
 
         def publish():
@@ -493,12 +560,14 @@ class ArmClient:
             self.pub_ik_arm.publish(String(data='auto'))
         return res.get('arm') or arm
 
-    def move_tilted(self, task, pos_cm, arm, yaws, what):
-        """依序試 yaws（tilt_yaws 排好的手指朝向），moveit_bridge 拒絕（到不了、會撞、找不到路）就換下一個。回傳用了哪個朝向。"""
+    def move_tilted(self, task, pos_cm, arm, yaws, what, tilt=None):
+        """依序試 yaws（tilt_yaws 排好的手指朝向），moveit_bridge 拒絕（到不了、會撞、找不到路）就換下一個。回傳用了哪個朝向。
+        tilt = 手腕往下幾度（沒給 = self.tilt；放下回正時用比較小的）。"""
+        tilt = self.tilt if tilt is None else float(tilt)
         errs = []
         for yaw in yaws:
             try:
-                self.move_pose(task, pos_cm, arm, yaw, f'{what}（手腕往下 {self.tilt:g}°、手指 {yaw:+.0f}°）')
+                self.move_pose(task, pos_cm, arm, yaw, f'{what}（手腕往下 {tilt:g}°、手指 {yaw:+.0f}°）', tilt=tilt)
                 return yaw
             except TaskError as e:
                 if not any(r in e.detail for r in self.TILT_RETRY):
@@ -735,6 +804,8 @@ class DryArmClient:
         self.speed = float(cfg['grasp']['arm_speed'])
         self.tilt = float(cfg['grasp'].get('tilt_deg') or 0.0)
         self.tilt_extra = float(cfg['grasp'].get('tilt_extra_cm') or 0.0)
+        self.place_untilt = float(cfg['grasp'].get('place_untilt_deg') or 0.0)
+        self.grip_cm = cfg['grasp'].get('grip_center_cm')
 
     def set_speed(self, speed=None):
         if speed is not None:
@@ -743,13 +814,25 @@ class DryArmClient:
     def set_tilt(self, deg):
         self.tilt = float(deg)
 
+    def set_untilt(self, deg):
+        self.place_untilt = float(deg)
+
+    def grip_m(self, arm):
+        return tg.grip_vec(arm, self.grip_cm)
+
+    def pose_mode(self):
+        return self.tilt > 0 or tg.grip_vec('right', self.grip_cm) is not None
+
     def tilt_extra_cm(self, arm, size_m):
         return self.tilt_extra if self.tilt > 0 else 0.0
 
-    def tilt_yaws(self, task, arm, points_cm):
+    def clear_top_cm(self, arm, tilt, size_m, gap_cm):
+        return 0.0       # 沒有手的外形：放開後照原本抬 lift_cm
+
+    def tilt_yaws(self, task, arm, points_cm, route=None, tilt=None):
         return [0.0]
 
-    def move_tilted(self, task, pos_cm, arm, yaws, what):
+    def move_tilted(self, task, pos_cm, arm, yaws, what, tilt=None):
         self.move(task, pos_cm, 'top', arm, what)
         return yaws[0]
 

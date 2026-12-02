@@ -120,8 +120,6 @@ function NewRelativeSpeed() {
     .getElementsByClassName('inthesmallbox2')
     .length + 1;
 
-  // 欄位 i 對應馬達 ID + 1，故此清單即大顆馬達 ID 16~19、22~25
-  var specialCols = [17, 18, 19, 20, 23, 24, 25, 26];
 
   // clamp helper
   function makeClamper(maxVal) {
@@ -156,15 +154,18 @@ function NewRelativeSpeed() {
     // 設定初始值
     if (i === 1) {
       input.value = -1;
-    } else if (specialCols.includes(i)) {
-      // 大顆馬達（ID 16~19、22~25，欄位 i = ID + 1）預設速度較高
-      input.value = 3478;
+    } else if (i >= 2 && i <= 28) {
+      // 欄位 i = 馬達 ID + 1。預設跟 X 系列速度 50 同轉速（約 11.5 rpm）：
+      // X 50、H42 3478、H54 5747（換算見 Interface.js motorSpeedLikeX）
+      input.value = motorSpeedLikeX(i - 1, 50);
     } else {
       input.value = 50;
     }
 
     // 決定這個欄位的 clamp 上限
-    var maxVal = specialCols.includes(i) ? 10000 : 10000;
+    var maxVal = (i >= 2 && i <= 28 && _motorModel(i - 1).series === 'PRO')
+      ? motorSpeedForRpm(i - 1, 10000 * 0.00329218)   // 同約 33 rpm：H42 10000、H54 16524
+      : 10000;
     input.addEventListener('change', makeClamper(maxVal));
 
     div2.appendChild(input);
@@ -321,8 +322,6 @@ function NewAbsoluteSpeed() {
   var div2 = document.createElement('div');
   div2.className = "inthesmallbox4";
 
-  // 想要變 1000 的欄位 index（i 對應到第 2~42 欄中的第 i 欄）
-  var specialCols = [17, 18, 19, 20, 23, 24, 25, 26];
 
   for (var i = 1; i <= 41; i++) {
     var input = document.createElement('input');
@@ -332,9 +331,10 @@ function NewAbsoluteSpeed() {
     if (i === 1) {
       // 原本第 2 欄 (i==1) 預設 -1
       input.value = -1;
-    } else if (specialCols.includes(i)) {
-      // 大顆馬達（ID 16~19、22~25，欄位 i = ID + 1）預設速度較高
-      input.value = 3478;
+    } else if (i >= 2 && i <= 28) {
+      // 欄位 i = 馬達 ID + 1。預設跟 X 系列速度 50 同轉速（約 11.5 rpm）：
+      // X 50、H42 3478、H54 5747（換算見 Interface.js motorSpeedLikeX）
+      input.value = motorSpeedLikeX(i - 1, 50);
     } else {
       input.value = 50;
     }
@@ -569,33 +569,19 @@ function CopyToAbsolute()
   var lastRowPos = tablePos.getElementsByTagName('div')[totalRows - 1];
   var lastRowSpd = tableSpd.getElementsByTagName('div')[totalRows - 1];
 
-  // 4. 迴圈讀取 motor_val_1 ~ 21 的數值並寫入
-const customDefaults = {
-    16:  { pos: 151912, spd: 1000 },
-    17: { pos: 151912,  spd: 1000 },
-    18:  { pos: 151912, spd: 1000 },  
-    19:  { pos: 151912, spd: 1000 },
-    22:  { pos: 151912, spd: 1000 },
-    23:  { pos: 151912, spd: 1000 },
-    24:  { pos: 151912, spd: 1000 },
-    25:  { pos: 151912, spd: 1000 },
-  };
-
-for (var i = 1; i <= 27; i++) 
+  // 4. 讀取 motor_val_1 ~ 27 寫入。沒收到過回授的馬達，位置填該型號中心（X 2048、PRO 0），
+  //    速度 X 50、PRO 約 3.3 rpm（H42 1000、H54 1652），沿用舊版的轉速。
+  //    （舊版 PRO 預設 151912，等於轉到 +180°，已移除）
+for (var i = 1; i <= 27; i++)
   {
-    // 先抓取 HTML 元素 (防呆：確保該欄位真的存在)
-    // 【修正這裡】把 'motorval' 改成 'motor_val_'
-    var motorElement = document.getElementById('motor_val_' + i); 
-    var motorValue = motorElement ? Number(motorElement.value) : 0;
+    var motorElement = document.getElementById('motor_val_' + i);
+    var hasReading = motorElement && motorElement.dataset.live === '1' && motorElement.value !== '';
+    var isPro = _motorModel(i).series === 'PRO';
 
-    // 決定這顆馬達的預設值與速度
-    var fallbackPos = (customDefaults[i] && customDefaults[i].pos !== undefined) ? customDefaults[i].pos : 2048;
-    var targetSpd   = (customDefaults[i] && customDefaults[i].spd !== undefined) ? customDefaults[i].spd : 50;
+    var fallbackPos = motorCenter(i);
+    var targetSpd   = isPro ? motorSpeedForRpm(i, 1000 * 0.00329218) : 50;
 
-    // 將數值填入 AbsolutePosition (如果有讀到有效數值且不為 0 就用讀到的，否則用 fallbackPos)
-    lastRowPos.getElementsByClassName('textbox')[i].value = (motorValue !== 0) ? motorValue : fallbackPos;
-
-    // 將數值填入 AbsoluteSpeed (直接套用上面決定的速度)
+    lastRowPos.getElementsByClassName('textbox')[i].value = hasReading ? Number(motorElement.value) : fallbackPos;
     lastRowSpd.getElementsByClassName('textbox')[i].value = targetSpd;
   }
 

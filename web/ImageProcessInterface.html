@@ -240,6 +240,19 @@
 			}
 		}
 
+		// driver_node 從馬達讀回的實際扭力（/torque_state，latched、每秒重發，index 0 對應 ID 1），校正頭部三顆
+		// 還在等查詢時也先暫存，跟 /set_torque 一樣等查詢回來後再套
+		var HeadTorqueHw_Subscriber = null;
+		function onHeadTorqueHwMsg(msg) {
+			if (!msg || !msg.data) return;
+			HEAD_TORQUE_IDS.forEach(function (h) {
+				if (msg.data.length < h) return;
+				var state = msg.data[h - 1] ? 1 : 0;
+				if (headTorquePending) headTorquePending.push([h, state]);
+				else applyHeadTorque(h, state);
+			});
+		}
+
 		function finishHeadTorqueQuery(seq, states) {
 			// 已經有更新的查詢，或這次已經處理過（逾時或已回來）就不再套用
 			if (seq !== headTorqueReqSeq || !headTorquePending) return;
@@ -265,6 +278,16 @@
 					messageType: 'std_msgs/Int16MultiArray'
 				});
 				HeadTorqueSync_Subscriber.subscribe(onHeadTorqueMsg);
+
+				if (HeadTorqueHw_Subscriber != null) {
+					HeadTorqueHw_Subscriber.unsubscribe();
+				}
+				HeadTorqueHw_Subscriber = new ROSLIB.Topic({
+					ros: ros,
+					name: '/torque_state',
+					messageType: 'std_msgs/Int16MultiArray'
+				});
+				HeadTorqueHw_Subscriber.subscribe(onHeadTorqueHwMsg);
 			} catch (e) {
 				console.warn("頭部扭力訂閱失敗:", e);
 			}

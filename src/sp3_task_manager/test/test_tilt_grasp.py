@@ -151,6 +151,136 @@ def test_find_yaws_near_body(kit):
     assert ok and all(-130.0 <= y <= -50.0 for y in ok)
 
 
+def test_find_yaws_start_outside_all_points(kit, monkeypatch):
+    """靠近身體 (10, 4) 30°：抓取點解出的起始方向（約 −114°）預抓、抬起都不行，三點都行的是 −140～−120°。
+    2026-12-02 前三點一起接著解，一步都走不出去、退回完整掃描（.200 上 5～20 秒）；現在先找抓取點的整段再檢查其他點。"""
+    ik, _, seeds, hand = kit
+    monkeypatch.setattr(tg, 'feasible_yaws', lambda *a, **k: pytest.fail('不應該退回完整掃描'))
+    ok = tg.find_yaws(ik, 'right', _grasp_points(hand, [10.0, 4.0], 30.0), 30.0, seeds)
+    assert ok and all(-150.0 <= y <= -110.0 for y in ok)
+
+
+def _meas_sim(table_xyz):
+    """桌面座標 → 模擬目標（量測座標加高度補償 → base_link m），同 ArmClient.tilt_yaws。"""
+    m = gp.table_to_meas(list(table_xyz), CFG['table'], CFG['frames'])
+    return gp.from_meas(m + [0.0, 0.0, rp.real_z_comp_cm(CFG['ready_pose'], m[0])], CFG['frames'])
+
+
+@pytest.fixture(scope='module')
+def left_kit():
+    if not os.path.exists(os.path.join(ARM_SCRIPTS, 'kinematics.py')) or not os.path.exists(URDF):
+        pytest.skip('找不到 armpackage 的 kinematics.py 或 URDF')
+    ik, _, seeds = tg.load_kinematics('left', ARM_SCRIPTS, URDF, LIMITS)
+    return ik, seeds
+
+
+def test_choose_yaws_matches_bridge_log(left_kit):
+    """.200 log 2026-12-01 19:5x（測試區移到座標，左手）：
+    (−30, 29, 13) 45° 只看終點先試 +10／+30／−10，moveit_bridge 都回「最後 10 cm 直線靠近途中碰到關節極限」；
+    (−29, 30, 13) 45° 同樣三個都被拒；同一點 30° 手指 +10 到了。照 bridge 走法檢查後要排除被拒的、留下到得了的。"""
+    ik, seeds = left_kit
+    good, plain = tg.choose_yaws(ik, 'left', [_meas_sim((-30, 29, 13))], 45.0, seeds, route=[0])
+    assert plain[:3] == [10.0, 30.0, -10.0]
+    assert good and not set(good) & {10.0, 30.0, -10.0}
+    good, plain = tg.choose_yaws(ik, 'left', [_meas_sim((-29, 30, 13))], 45.0, seeds, route=[0])
+    assert plain and good == []
+    good, plain = tg.choose_yaws(ik, 'left', [_meas_sim((-30, 29, 13))], 30.0, seeds, route=[0])
+    assert good and good[0] == plain[0] == 10.0
+    assert tg.choose_yaws(ik, 'left', [_meas_sim((-30, 29, 13))], 30.0, seeds)[0] == plain    # route 沒給 = 只看終點
+
+
+def test_choose_yaws_pick_route(kit):
+    """取放流程（預抓 → 抓取 → 抬起）在常用的位置：檢查後第一個跟只看終點的一樣（不會多排除）。"""
+    ik, _, seeds, hand = kit
+    for xy in ([18.9, 28.0], [18.9, 12.0]):
+        good, plain = tg.choose_yaws(ik, 'right', _grasp_points(hand, xy, 45.0), 45.0, seeds, route=[1, 0, 2])
+        assert good and good[0] == plain[0]
+
+
+def test_bridge_constants():
+    """choose_yaws 照 moveit_bridge 的走法模擬：數字要跟 moveit_bridge.py 一樣（那邊改了這裡要跟著改）。"""
+    import re
+    src = open(os.path.join(ARM_SCRIPTS, 'moveit_bridge.py'), encoding='utf-8').read()
+
+    def val(name):
+        m = re.search(rf'^{name}\s*=\s*([^#\n]+)', src, re.M)
+        assert m, name
+        return eval(m.group(1), {'np': np})                         # noqa: S307  自己 repo 的常數
+    assert val('PRE_DIST') == tg.PRE_DIST and val('CART_STEP') == tg.CART_STEP
+    assert val('MAX_JUMP') == tg.MAX_JUMP and val('HOLD_DIST') == tg.HOLD_DIST
+    assert val('SMALL_JOINT') == pytest.approx(tg.SMALL_JOINT) and val('IK_ITERS') == tg.LINE_ITERS
+
+
+GRIP = CFG['grasp']['grip_center_cm']
+
+
+def test_thumb_side_matches_urdf():
+    """THUMB_SIDE（往大拇指側 = 手掌座標 ±Y）要跟 URDF 一樣：右手大拇指底座在 +Y、左手在 −Y。"""
+    if not os.path.exists(URDF):
+        pytest.skip('找不到 URDF')
+    from sp3_task_manager.arm_shape import ArmShape
+    shape = ArmShape(URDF, lambda pkg: os.path.join(HERE, '..', '..', 'armpackage', pkg), meshes=False)
+    for arm, h in (('right', 'rh_'), ('left', 'lh_')):
+        T = np.linalg.inv(shape.link_T(h + 'hand_base_link', {})) @ shape.link_T(h + 'thumb_metacarpals_base2', {})
+        assert np.sign(T[1, 3]) == tg.THUMB_SIDE[arm]
+
+
+def test_grip_vec():
+    assert tg.grip_vec('right', None) is None and tg.grip_vec('left', [0, 0, 0]) is None
+    r, l = tg.grip_vec('right', [4.5, 1.7, 4.2]), tg.grip_vec('left', [4.5, 1.7, 4.2])
+    assert np.allclose(r, [0.045, 0.017, 0.042]) and np.allclose(l, [0.045, -0.017, 0.042])
+    assert len(GRIP) == 3 and tg.grip_vec('right', GRIP) is not None      # 設定檔預設有開
+
+
+@pytest.mark.parametrize('arm', ['right', 'left'])
+@pytest.mark.parametrize('tilt', [0.0, 30.0, 45.0])
+@pytest.mark.parametrize('yaw', [-120.0, -60.0, 0.0, 40.0])
+def test_grip_center_lands_on_target(arm, tilt, yaw):
+    """送給 bridge 的掌心（palm_target）+ 手的姿態 × 抓取中心 = 水平剛好在目標上、高度 = 掌心高度 + grip_drop。"""
+    g = tg.grip_vec(arm, GRIP)
+    p = np.array([0.40, -0.19 if arm == 'right' else 0.19, -0.17])
+    palm = tg.palm_target(p, arm, tilt, yaw, g)
+    grip = palm + tg.tilted_R(arm, tilt, yaw) @ g
+    assert np.allclose(grip[:2], p[:2], atol=1e-9)
+    assert palm[2] == pytest.approx(p[2]) and grip[2] == pytest.approx(p[2] + tg.grip_drop(arm, tilt, g))
+    assert tg.palm_target(p, arm, tilt, yaw, None) == pytest.approx(p)          # 沒設定 = 掌心點對準
+
+
+def test_grip_shift_size():
+    """掌心往回退多少（模型值 [4.5, 1.7, 4.2]）：沿手指 0° 4.2、30° 1.4、45° 約 0；往大拇指側一直 1.7。"""
+    g = tg.grip_vec('right', [4.5, 1.7, 4.2])
+    for tilt, along in ((0.0, 4.2), (30.0, 1.39), (45.0, -0.21)):
+        sh = tg.grip_shift('right', tilt, 0.0, g) * 100
+        f = tg.tilted_R('right', 0.0, 0.0)[:, 2]                    # 手指水平方向（0°）
+        side = tg.tilted_R('right', 0.0, 0.0)[:, 1]
+        assert sh @ f == pytest.approx(along, abs=0.02) and sh @ side == pytest.approx(1.7, abs=0.02)
+
+
+def test_choose_yaws_grip(kit):
+    """抓取中心對準：IK 解出來的姿勢 = 抓取中心在瓶子軸心上（工具點換成抓取中心），取放路線也做得到。"""
+    ik, _, seeds, hand = kit
+    g = tg.grip_vec('right', GRIP)
+    pts = _grasp_points(hand, [18.9, 28.0], 30.0)
+    good, plain = tg.choose_yaws(ik, 'right', pts, 30.0, seeds, route=[1, 0, 2], grip_m=g)
+    assert good
+    y = good[0]
+    R = tg.tilted_R('right', 30.0, y)
+    palm = tg.palm_target(pts[0], 'right', 30.0, y, g)
+    q = ik.solve_many(palm, seeds, R=R, max_sols=1)[0]
+    T = ik(q)
+    assert np.allclose((T[:3, 3] + T[:3, :3] @ g)[:2], pts[0][:2], atol=2e-3)
+
+
+def test_extra_height_grip(kit):
+    """抓取中心對準時要多抬的：0° 不用（跟原本一樣），斜的幾 cm 以內（離線算 b1 30° 0.5、45° 1.5；b2 1.4、1.5）。"""
+    hand = kit[3]
+    g = tg.grip_vec('right', GRIP)
+    for size in (B1, B2):
+        assert tg.extra_height_m(hand, 'right', 0.0, size, grip_m=g) == 0.0
+        for t in (30.0, 45.0):
+            assert 0.0 <= tg.extra_height_m(hand, 'right', t, size, grip_m=g) < 0.03
+
+
 def test_find_yaws_unreachable(kit):
     """手指朝哪都到不了（桌面座標 (5, 30) 傾 60°，完整掃描也是 []）：很快回 []。"""
     ik, _, seeds, hand = kit
@@ -169,3 +299,83 @@ def test_config_defaults():
     g = CFG['grasp']
     assert g['tilt_deg'] == 0.0 and g['tilt_extra_cm'] == 0.0           # 預設 = 原本的抓法
     assert 0.0 <= g['tilt_deg'] <= tg.MAX_TILT
+
+
+# ---------------------------------------------------------------------------
+# 放下回正（2026-12-02）
+# ---------------------------------------------------------------------------
+def test_place_tilt():
+    assert tg.place_tilt(40, 15) == 25
+    assert tg.place_tilt(10, 15) == 0          # 最低 0
+    assert tg.place_tilt(40, 0) == 40          # 0 = 跟抓的角度一樣
+    assert tg.place_tilt(40, -5) == 40         # 負的當 0
+
+
+@pytest.mark.parametrize('arm', ['right', 'left'])
+def test_untilt_dz_keeps_bottle_bottom(arm):
+    """藥瓶從抓取中心直直掛著：抓的時候、放的時候瓶底在掌心下方的距離 + 掌心高度改的量 要一樣。"""
+    g = tg.grip_vec(arm, [4.5, 1.7, 4.2])
+    for t0, t1 in [(45, 30), (45, 0), (30, 15), (40, 40)]:
+        dz = tg.untilt_dz_cm(arm, t0, t1, g)
+        # 抓取中心高度（相對掌心）+ 掌心改的量：放下時抓取中心要停在原本（不回正時）的位置
+        assert np.isclose(tg.grip_drop(arm, t1, g) * 100 + dz, tg.grip_drop(arm, t0, g) * 100)
+    assert np.isclose(tg.untilt_dz_cm(arm, 45, 30, g), -0.15, atol=0.02)
+    assert np.isclose(tg.untilt_dz_cm(arm, 45, 0, g), -1.65, atol=0.02)
+    assert tg.untilt_dz_cm(arm, 45, 30, None) == 0.0
+
+
+# ---------------------------------------------------------------------------
+# 張開手勢的手外形（放開藥瓶後抬多高，2026-12-02）
+# ---------------------------------------------------------------------------
+def test_finger_q_matches_handpackage_and_urdf():
+    import re
+    hc = os.path.join(HERE, '..', '..', 'handpackage', 'handpackage', 'hand_config.py')
+    if not os.path.exists(hc) or not os.path.exists(URDF):
+        pytest.skip('找不到 handpackage hand_config.py 或 URDF')
+    m = re.search(r'^ARC_MAX\s*=\s*(\[[^\]]*\])', open(hc, encoding='utf-8').read(), re.M)
+    assert eval(m.group(1)) == tg.HAND_ARC_MAX                       # noqa: S307  只有數字
+    urdf = open(URDF, encoding='utf-8').read()
+    for h in ('rh_', 'lh_'):
+        for name, (src, k) in tg.HAND_MIMIC.items():
+            mm = re.search(rf'<joint\s+name="{h}{name}".*?<mimic\s+joint="{h}{src}"\s+multiplier="([-\d.]+)"', urdf, re.S)
+            assert mm is not None and float(mm.group(1)) == pytest.approx(k), (h, name)
+    q = tg.finger_q('right', [255, 0, 255, 255, 255, 255])
+    assert q['rh_thumb_cmc_yaw'] == pytest.approx(1.36) and q['rh_index_mcp_pitch'] == 0.0
+    assert tg.finger_q('left', None) == {}
+
+
+@pytest.fixture(scope='module')
+def hands():
+    if not os.path.exists(os.path.join(ARM_SCRIPTS, 'kinematics.py')) or not os.path.exists(URDF):
+        pytest.skip('找不到 armpackage 的 kinematics.py 或 URDF')
+    from sp3_task_manager.arm_shape import ArmShape
+    shape = ArmShape(URDF, lambda pkg: os.path.join(HERE, '..', '..', 'armpackage', pkg))
+    out = {}
+    for arm in ('right', 'left'):
+        _, joints, _ = tg.load_kinematics(arm, ARM_SCRIPTS, URDF, LIMITS)
+        out[arm] = (dp.hand_in_palm(shape, arm, joints),
+                    dp.hand_in_palm(shape, arm, joints, finger_q=tg.finger_q(arm, CFG['hand']['open_pos'])))
+    return out
+
+
+@pytest.mark.parametrize('arm', ['right', 'left'])
+def test_open_hand_thumb_lower(arm, hands):
+    """open_pos 大拇指橫擺過來（20）：手最低處在掌心下方約 8.8 cm，手指伸直只有 4.5（掌心座標 +X = 掌心外）。"""
+    straight, opened = hands[arm]
+    assert straight[:, 0].max() * 100 == pytest.approx(4.5, abs=0.3)
+    if CFG['hand']['open_pos'][1] <= 50:
+        assert opened[:, 0].max() * 100 > 7.5
+
+
+@pytest.mark.parametrize('arm', ['right', 'left'])
+def test_clear_top_open_hand(arm, hands):
+    """放開後抬起：張開手勢離 b1 3 cm 要比原本（place_gap 1 + palm_gap 1 + 多抬 + lift 5）高；細的 b2 不會比較低。"""
+    straight, opened = hands[arm]
+    g = tg.grip_vec(arm, [4.5, 1.7, 4.2])
+    t0, t1 = 40.0, tg.place_tilt(40.0, 15.0)
+    for size, must_raise in ((B1, True), (B2, False)):
+        old = 1 + 1 + tg.extra_height_m(straight, arm, t0, size, grip_m=g) * 100 + tg.untilt_dz_cm(arm, t0, t1, g) + 5
+        new = tg.standoff_top_m(opened, arm, t1, size, 0.03, g) * 100
+        if must_raise:
+            assert new > old + 1.0
+        assert max(old, new) >= old

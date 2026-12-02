@@ -6,6 +6,7 @@ from rclpy.node import Node
 from sensor_msgs.msg import JointState
 from std_msgs.msg import Int16MultiArray
 from nstc_msgs.msg import HeadPackage 
+from rclpy.qos import QoSProfile, DurabilityPolicy
 import threading
 from collections import defaultdict
 from dynamixel_sdk import *
@@ -20,7 +21,7 @@ ADDR_X_PRESENT_VELOCITY       = 128  # 4 bytes, signed
 ADDR_X_PRESENT_POSITION       = 132  # 4 bytes, signed
 ADDR_X_INDIRECT_WRITE_START   = 578
 
-# P-Series / Pro-Series (H42-20-S300-R)
+# P-Series / Pro-Series（舊 PRO：H42-20-S300-R、H54-100-S500-R，兩種控制表位址相同）
 ADDR_P_TORQUE_ENABLE          = 562
 ADDR_P_GOAL_POSITION          = 596
 ADDR_P_PROFILE_VELOCITY       = 600
@@ -42,6 +43,10 @@ ADDR_INDIRECT_DATA_WRITE      = 634
 LEN_INDIRECT_DATA_WRITE       = 8   
 
 PROTOCOL_VERSION              = 2.0
+
+# Protocol 2.0 狀態封包的 error byte：bit7 = Alert（馬達 Hardware Error Status 有警示），
+# bit0~6 才是這個指令本身的錯誤。Alert 時指令照樣執行、讀值有效，所以判斷成功只看 bit0~6。
+ERR_MASK_NO_ALERT = 0x7F
 DEFAULT_BAUDRATE              = 1000000
 ALL_TARGET_IDS                = list(range(1, 31))
 
@@ -64,7 +69,15 @@ class DynamixelDriver(Node):
         self.torque_requests = []
         self.id_port_map = {} # 格式: {mid: (gw, gr, ph, is_p_series)}
 
+        # 扭力實際狀態：開機時從馬達讀回 Torque Enable，之後每次寫入成功就更新。
+        # 這是硬體讀回的值，不是指令快取；沒連上的馬達記為 0。
+        self.torque_enable = {mid: 0 for mid in ALL_TARGET_IDS}
+        # latched：motionpackage／網頁晚啟動或重連，一訂閱就會拿到最後一次的完整狀態
+        latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.torque_state_pub = self.create_publisher(Int16MultiArray, '/torque_state', latched)
+
         self._init_hardware()
+        self._publish_torque_state()
 
         # ROS 介面
         self.joint_pub       = self.create_publisher(JointState, '/joint_states', 10)
@@ -76,6 +89,10 @@ class DynamixelDriver(Node):
 
         # 建議走路控制提升至 20Hz (0.05s)，診斷時可維持 0.5s
         self.timer = self.create_timer(0.02, self._control_loop)
+
+        # 每秒重發扭力狀態：rosbridge 不一定會把 latched 訊息補給晚連上的網頁，
+        # 定期重發讓網頁／motionpackage 不管何時連上，最多 1 秒就校正。
+        self.torque_state_timer = self.create_timer(1.0, self._periodic_torque_state)
 
     def _init_hardware(self):
         pk = PacketHandler(PROTOCOL_VERSION)
@@ -103,8 +120,10 @@ class DynamixelDriver(Node):
                 model_num, result, _ = pk.ping(ph, mid)
                 if result == COMM_SUCCESS:
                     # --- 自動判定系列 ---
-                    # 你的配置: 16-19, 22-25 是 H42 (Pro)，其餘是 X 系列
-                    is_p_series = (16 <= mid <= 19 or 22 <= mid <= 25)
+                    # 2026-11 新機配置（跟 web/js/motor_spec.js 一致）：
+                    #   腿部 16–27 全是 PRO：H54-100-S500-R 16/19/22/25、H42-20-S300-R 其餘 8 顆；其他 ID 是 X 系列
+                    #   （舊配置只有 16–19、22–25 是 H42，20/21/26/27 是 X）
+                    is_p_series = (16 <= mid <= 27)
                     
                     read_addr = ADDR_P_PRESENT_POSITION if is_p_series else ADDR_X_PRESENT_POSITION
                     tools = port_tools[ph]
@@ -120,12 +139,71 @@ class DynamixelDriver(Node):
                     
                     current_gr.addParam(mid)
                     self.id_port_map[mid] = (tools['gw'], current_gr, ph, is_p_series)
-                    self._setup_single_indirect_address(ph, pk, mid)
-                    self.get_logger().info(f"ID {mid:02d} 初始化成功 ({'P-Series' if is_p_series else 'X-Series'})")
+
+                    # 開機不再無條件關扭力：
+                    #   馬達斷過電 → 扭力本來就是 OFF，X 系列的 indirect 映射（RAM）也掉了，照常重寫。
+                    #   只重開 launch、馬達沒斷電 → 映射還在，跳過重寫，扭力保持原狀，機器人不會軟掉。
+                    t_addr = ADDR_P_TORQUE_ENABLE if is_p_series else ADDR_X_TORQUE_ENABLE
+                    te = self._read_torque_enable(ph, pk, mid, t_addr)
+                    if not self._indirect_address_ok(ph, pk, mid):
+                        if te:
+                            self.get_logger().warn(
+                                f"ID {mid:02d} 扭力開著但 Indirect Address 不符，必須關扭力重寫（這顆會洩力）")
+                        self._setup_single_indirect_address(ph, pk, mid)
+                        te = 0
+                    self.torque_enable[mid] = te
+
+                    # 扭力開著時，初始目標用馬達「原本的 Goal Position」而不是現在位置，
+                    # 否則負重下的下垂量會被當成新目標，每重開一次就沉一點。
+                    if te:
+                        g_addr = ADDR_P_GOAL_POSITION if is_p_series else ADDR_X_GOAL_POSITION
+                        gval, gres, gerr = pk.read4ByteTxRx(ph, mid, g_addr)
+                        if gres == COMM_SUCCESS and (gerr & ERR_MASK_NO_ALERT) == 0:
+                            if gval > 0x7FFFFFFF: gval -= 4294967296
+                            with self.data_lock:
+                                self.joint_data[mid]['goal'] = gval
+
+                    self.get_logger().info(
+                        f"ID {mid:02d} 初始化成功 ({'P-Series' if is_p_series else 'X-Series'})，"
+                        f"扭力={'ON' if te else 'OFF'}")
                     break
         total = len(self.id_port_map)
         self.get_logger().info(f"硬體初始化完成，共連接 {total}/{len(ALL_TARGET_IDS)} 顆馬達。")
 
+
+    def _read_torque_enable(self, ph, pk, mid, t_addr):
+        """從馬達讀回 Torque Enable，失敗重試 3 次，仍失敗視為 OFF。"""
+        for _ in range(3):
+            v, res, err = pk.read1ByteTxRx(ph, mid, t_addr)
+            if res == COMM_SUCCESS and (err & ERR_MASK_NO_ALERT) == 0:
+                return 1 if v else 0
+        return 0
+
+    def _indirect_address_ok(self, ph, pk, mid):
+        """逐格比對 Indirect Address 映射（Profile Velocity 4 byte + Goal Position 4 byte）。"""
+        is_p = self.id_port_map[mid][3]
+        base_idx = ADDR_P_INDIRECT_WRITE_START if is_p else ADDR_X_INDIRECT_WRITE_START
+        src_vel = ADDR_P_PROFILE_VELOCITY if is_p else ADDR_X_PROFILE_VELOCITY
+        src_pos = ADDR_P_GOAL_POSITION if is_p else ADDR_X_GOAL_POSITION
+        expected = [src_vel + i for i in range(4)] + [src_pos + i for i in range(4)]
+        for i, want in enumerate(expected):
+            val, res, err = pk.read2ByteTxRx(ph, mid, base_idx + i * 2)
+            if res != COMM_SUCCESS or (err & ERR_MASK_NO_ALERT) != 0 or val != want:
+                return False
+        return True
+
+    def _publish_torque_state(self):
+        """發布完整扭力狀態：index 0 對應 ID 1，1 = ON、0 = OFF。"""
+        msg = Int16MultiArray()
+        msg.data = [self.torque_enable.get(mid, 0) for mid in ALL_TARGET_IDS]
+        self.torque_state_pub.publish(msg)
+
+    def _periodic_torque_state(self):
+        # 還有扭力指令排隊沒處理時先不發，否則會把網頁剛按下的狀態蓋回舊值
+        with self.data_lock:
+            if self.torque_requests:
+                return
+        self._publish_torque_state()
 
     def _setup_single_indirect_address(self, ph, pk, mid):
         """設定間接位址映射：將 Velocity 與 Goal Position 映射到 Indirect Data 區塊"""
@@ -192,6 +270,7 @@ class DynamixelDriver(Node):
                     if res != COMM_SUCCESS:
                         self.get_logger().error(f"ID {mid} Torque OFF 失敗: {pk.getTxRxResult(res)}")
                     else:
+                        self.torque_enable[mid] = 0
                         self.get_logger().info(f"ID {mid} Torque 狀態已切換至 0")
 
                 elif state == 1:
@@ -222,14 +301,20 @@ class DynamixelDriver(Node):
                     expected = ADDR_P_PROFILE_VELOCITY if is_p else ADDR_X_PROFILE_VELOCITY
                     val, result, _ = pk.read2ByteTxRx(ph, mid, base_idx)
                     if result != COMM_SUCCESS or val != expected:
-                        self._setup_single_indirect_address(ph, pk, mid)
+                        self._setup_single_indirect_address(ph, pk, mid)   # 內含關扭力
+                        self.torque_enable[mid] = 0
 
                     # 步驟 5：最後才開扭力（馬達 Goal Position 已是正確值，不會暴衝）
                     res, _ = pk.write1ByteTxRx(ph, mid, t_addr, 1)
                     if res != COMM_SUCCESS:
                         self.get_logger().error(f"ID {mid} Torque ON 失敗: {pk.getTxRxResult(res)}")
                     else:
+                        self.torque_enable[mid] = 1
                         self.get_logger().info(f"ID {mid} Torque 狀態已切換至 1")
+
+        # 有處理扭力指令就回報一次實際結果（寫入失敗的那顆會維持原值）
+        if current_reqs:
+            self._publish_torque_state()
 
         # --- 1. 並列讀取 (保持不變) ---
         active_ports = list(set(ph for _, _, ph, _ in self.id_port_map.values()))

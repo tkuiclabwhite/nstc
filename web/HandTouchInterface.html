@@ -106,6 +106,8 @@
 				</td>
 				<td style="padding-left:20px;">Rate:&nbsp;<span id="ht-rate" class="state-on">-- / -- Hz</span></td>
 				<td style="padding-left:20px;">時間窗:&nbsp;<input type="text" id="ht-win" class="TxtS" value="10">&nbsp;s</td>
+				<td><input type="button" id="ht-watch" class="Button" value="開始監看壓感" onclick="toggleWatch()"
+				           title="按了才訂閱壓感 topic。SDK 只要有人訂閱壓感就會每個週期讀矩陣，手的控制會變慢，看完記得停止"></td>
 				<td><input type="button" id="ht-pause" class="Button" value="暫停" onclick="togglePause()"></td>
 			</tr>
 		</table>
@@ -162,7 +164,7 @@
 
 		<!-- ================= 溫度 / 扭矩 ================= -->
 		<section class="wide" align="center">
-			<b><h align="center" style="font-size: 23px">馬達溫度與扭矩</h></b>
+			<b><h align="center" style="font-size: 23px">馬達溫度與扭矩上限</h></b>
 			<table class="control">
 				<tr>
 					<td class="label">來源:</td>
@@ -173,7 +175,7 @@
 						       onclick="toggleCurveAuto()"
 						       title="自動會把 Y 軸縮到資料範圍，靜止時的小幅跳動看起來會很大">
 						<span style="font-size:12px; color:#bbb;">
-							固定：溫度 20~80 °C、扭矩 0~255
+							固定：溫度 20~80 °C、扭矩上限 0~255（硬體回讀的設定值，不是負載）
 						</span>
 					</td>
 				</tr>
@@ -200,7 +202,10 @@
         ros.on('error', function () { setConn(false); });
         ros.on('close', function () { setConn(false); });
 
+        var connOk = false;
         function setConn(ok) {
+            connOk = !!ok;
+            if (!connOk) touchTopics = [];     // 斷線：訂閱跟著舊連線一起沒了，重連時再訂
             document.getElementById('connected').style.display = ok ? 'inline' : 'none';
             if (!ok) document.body.style.backgroundImage = 'url(./picture/Gray_Background.jpg)';
         }
@@ -263,23 +268,53 @@
         // ===================================================================
         // Topics
         // ===================================================================
+        // 壓感（_mass / 矩陣）只在「監看」中才訂閱：SDK（linker_hand.py）只要有人訂閱壓感，
+        // 每個週期就會去讀五指矩陣，手的控制迴路會變慢。所以開頁不訂，
+        // 按「開始監看壓感」才訂；暫停時也先取消訂閱，繼續再訂回來。
+        var watching = false;
+        var touchTopics = [];
+
         function createTopics() {
             SIDES.forEach(function (side) {
-                new ROSLIB.Topic({
-                    ros: ros, name: '/cb_' + side + '_hand_matrix_touch_mass',
-                    messageType: 'std_msgs/String'
-                }).subscribe(function (m) { onMass(side, m); });
-
-                new ROSLIB.Topic({
-                    ros: ros, name: '/cb_' + side + '_hand_matrix_touch',
-                    messageType: 'std_msgs/String'
-                }).subscribe(function (m) { onMatrix(side, m); });
-
                 new ROSLIB.Topic({
                     ros: ros, name: '/cb_' + side + '_hand_info',
                     messageType: 'std_msgs/String'
                 }).subscribe(function (m) { onInfo(side, m); });
             });
+            syncTouch();
+        }
+
+        function subscribeTouch() {
+            SIDES.forEach(function (side) {
+                var a = new ROSLIB.Topic({
+                    ros: ros, name: '/cb_' + side + '_hand_matrix_touch_mass',
+                    messageType: 'std_msgs/String'
+                });
+                a.subscribe(function (m) { onMass(side, m); });
+
+                var b = new ROSLIB.Topic({
+                    ros: ros, name: '/cb_' + side + '_hand_matrix_touch',
+                    messageType: 'std_msgs/String'
+                });
+                b.subscribe(function (m) { onMatrix(side, m); });
+                touchTopics.push(a, b);
+            });
+        }
+
+        function unsubscribeTouch() {
+            touchTopics.forEach(function (t) { t.unsubscribe(); });
+            touchTopics = [];
+        }
+
+        function touchOn() { return watching && !paused; }
+
+        // 依「監看中、沒暫停」決定要不要訂閱
+        function syncTouch() {
+            if (touchOn() && connOk) {
+                if (!touchTopics.length) subscribeTouch();
+            } else if (touchTopics.length) {
+                unsubscribeTouch();
+            }
         }
 
         function onMass(side, msg) {
@@ -360,7 +395,7 @@
             var host = el('ht-curves');
             var h = '<tr>';
             SIDES.forEach(function (side) {
-                [['temp', '\u6e29\u5ea6 \u00b0C'], ['torque', '\u626d\u77e9']].forEach(
+                [['temp', '\u6e29\u5ea6 \u00b0C'], ['torque', '\u626d\u77e9\u4e0a\u9650']].forEach(
                     function (kv) {
                         h += '<th>' + (side === 'left' ? 'LEFT' : 'RIGHT')
                            + ' ' + kv[1] + '</th>';
@@ -640,7 +675,8 @@
                     r.n = 0; r.last = now;
                 }
             });
-            el('ht-rate').textContent = rate.left.hz + ' / ' + rate.right.hz + ' Hz';
+            el('ht-rate').textContent = touchOn() ? rate.left.hz + ' / ' + rate.right.hz + ' Hz'
+                                                  : (watching ? '暫停中' : '未監看');
 
             requestAnimationFrame(redraw);
         }
@@ -651,8 +687,17 @@
         function togglePause() {
             paused = !paused;
             var b = el('ht-pause');
-            b.textContent = paused ? '繼續' : '暫停';
+            b.value = paused ? '繼續' : '暫停';      // input 按鈕要改 value（原本改 textContent 字不會變）
             b.className = 'Button' + (paused ? ' on' : '');
+            syncTouch();
+        }
+
+        function toggleWatch() {
+            watching = !watching;
+            var b = el('ht-watch');
+            b.value = watching ? '停止監看壓感' : '開始監看壓感';
+            b.className = 'Button' + (watching ? ' on' : '');
+            syncTouch();
         }
         function toggleWaveAuto() {
             waveAuto = !waveAuto;

@@ -10,6 +10,7 @@
 | `/manip/test_cmd` | `std_msgs/String`（JSON） | 網頁測試區指令：stand / ready / record_ready / move / bottle / cancel（格式見 `try_cmd.py`），不跑完整流程 |
 | `/manip/speed` | `std_msgs/Float64` | 手臂速度（Dynamixel 單位 1～50），之後的任務、測試都用；馬上轉送 `/arm_speed_cmd`，`/manip/status` 的 `speed` 是現在的值 |
 | `/manip/tilt` | `std_msgs/Float64` | 手腕往下（度，0～60，0 = 掌心正朝下）：從上方抓時指尖往下幾度，之後的任務、測試都用；任務執行中不改；`/manip/status` 的 `tilt` 是現在的值。不是 0 時抓取、放置改送 `/arm_ik_target`（見 `tilt_grasp.py`） |
+| `/manip/untilt` | `std_msgs/Float64` | 放下回正（度，0～60）：放藥瓶時手腕往下 = 抓的角度 − 這個（最低 0），執行中也可以改、下一次放下開始用；`/manip/status` 的 `untilt` 是現在的值；重開回到設定檔 `grasp.place_untilt_deg` |
 | `/manip/test_result` | `std_msgs/String`（JSON） | 測試結果 `{"id", "cmd", "ok", "message"}` |
 | `/manip/pose` | `std_msgs/String`（JSON），2 Hz | 左右手掌心（模擬、實機）、要抓的藥瓶、最後的掌心目標，各有 base_link（m）與桌面座標（cm） |
 | `/manip/target` | `std_msgs/String`（JSON），1 Hz | 要抓的藥瓶（給 RobotViewer 畫，不是障礙物）：`{"class", "objects": [stick]}`，空 = 沒有 |

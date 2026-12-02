@@ -286,7 +286,7 @@
 					<td align="left"><span id="hc-grip-th"></span>
 						<input type="text" id="hc-grip-thall" class="TxtS" value="250"
 						       title="0~10200（40 格總和）。空載實測是 0，所以有數字就是真的碰到了。
-輕觸 50~150／輕握 200~400／紮實 600~1000">
+輕觸 50／輕握 100／紮實 200">
 						<input type="button" class="Button" value="All" onclick="setAllThreshold()">
 					</td>
 				</tr>
@@ -333,7 +333,7 @@
 	<script type="text/javascript">
 
         // ===================================================================
-        // 連線（寫法與 arm_control.html 一致）
+        // 連線
         // ===================================================================
         var myAddress = window.ROBOT_CONFIG.ip;
         var ros = new ROSLIB.Ros({ url: 'ws://' + window.ROBOT_CONFIG.ip + ':9090' });
@@ -347,12 +347,22 @@
         ros.on('error', function () { setConn(false); });
         ros.on('close', function () { setConn(false); });
 
+        // 沒連線時按鈕全部鎖住、連上才解開（跟 HandMotion 一樣；2026-11-25 新舊版一起加）
+        // 滑桿另外由 setOnline 依「那隻手有沒有上線」鎖
+        var connOk = false;
         function setConn(ok) {
+            connOk = !!ok;
             document.getElementById('connected').style.display = ok ? 'inline' : 'none';
             if (!ok) {
                 document.body.style.backgroundImage = 'url(./picture/Gray_Background.jpg)';
                 ['left', 'right'].forEach(function (s) { setOnline(s, false); });
             }
+            lockForConn();
+        }
+        // 會送指令的按鈕：預設動作、All / Set、夾持、STOP、雙手同步
+        function lockForConn() {
+            var bs = document.querySelectorAll('#container input[type=button], #stopButton, #hc-sync');
+            for (var i = 0; i < bs.length; i++) bs[i].disabled = !connOk;
         }
 
         function enterAddress() {
@@ -855,6 +865,7 @@
             // 預設動作是純前端的（js/hand_presets.js 用 <script src> 載入，
             // 所以這裡已經拿得到，不用等 rosbridge 也不用等非同步載入）
             renderPresets(window.HAND_PRESETS);
+            lockForConn();
         });
     	</script>
 </body>
