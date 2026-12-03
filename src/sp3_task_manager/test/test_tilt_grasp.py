@@ -197,6 +197,19 @@ def test_choose_yaws_pick_route(kit):
         assert good and good[0] == plain[0]
 
 
+def test_place_route_includes_retreat(kit):
+    """.200 log 2026-12-03 14:44（右手 b1 → tray_1，放下手腕往下 20°）：只檢查「上方 → 放下 → 回上方」挑到手指 +0°，
+    放開後抬到模擬掌心 前 41.4、右 25、高 105.4（離瓶頂 3 cm）時 bridge 回「掌心朝這個方向可以，手指轉不到這個角度」。
+    把抬起那點一起檢查（route [1, 0, 2]）要排除 +0°、還找得到別的朝向。目標用 bridge log 的模擬掌心（當時掌心對準）。"""
+    ik, _, seeds, _ = kit
+    place, above, retreat = (gp.from_meas(p, CFG['frames']) for p in ([41.3, 25.0, 97.0], [41.3, 25.0, 102.0],
+                                                                      [41.4, 25.0, 105.4]))
+    good, plain = tg.choose_yaws(ik, 'right', [place, above], 20.0, seeds, route=[1, 0, 1])
+    assert good[0] == 0.0
+    good, plain = tg.choose_yaws(ik, 'right', [place, above, retreat], 20.0, seeds, route=[1, 0, 2])
+    assert good and 0.0 not in good
+
+
 def test_bridge_constants():
     """choose_yaws 照 moveit_bridge 的走法模擬：數字要跟 moveit_bridge.py 一樣（那邊改了這裡要跟著改）。"""
     import re
@@ -211,7 +224,7 @@ def test_bridge_constants():
     assert val('SMALL_JOINT') == pytest.approx(tg.SMALL_JOINT) and val('IK_ITERS') == tg.LINE_ITERS
 
 
-GRIP = CFG['grasp']['grip_center_cm']
+GRIP = [4.5, 1.7, 4.2]       # 手的模型推的抓取中心（2026-12-02）。設定檔 2026-12-03 改回全 0（掌心對準），這裡照樣驗證模型
 
 
 def test_thumb_side_matches_urdf():
@@ -229,7 +242,8 @@ def test_grip_vec():
     assert tg.grip_vec('right', None) is None and tg.grip_vec('left', [0, 0, 0]) is None
     r, l = tg.grip_vec('right', [4.5, 1.7, 4.2]), tg.grip_vec('left', [4.5, 1.7, 4.2])
     assert np.allclose(r, [0.045, 0.017, 0.042]) and np.allclose(l, [0.045, -0.017, 0.042])
-    assert len(GRIP) == 3 and tg.grip_vec('right', GRIP) is not None      # 設定檔預設有開
+    assert len(CFG['grasp']['grip_center_cm']) == 3
+    assert len(CFG['grasp'].get('place_grip_center_cm', CFG['grasp']['grip_center_cm'])) == 3
 
 
 @pytest.mark.parametrize('arm', ['right', 'left'])
@@ -297,8 +311,9 @@ def test_raised():
 
 def test_config_defaults():
     g = CFG['grasp']
-    assert g['tilt_deg'] == 0.0 and g['tilt_extra_cm'] == 0.0           # 預設 = 原本的抓法
-    assert 0.0 <= g['tilt_deg'] <= tg.MAX_TILT
+    assert g['tilt_extra_cm'] == 0.0
+    assert 0.0 <= g['tilt_deg'] <= tg.MAX_TILT                          # 2026-12-03 鎖 40°（網頁欄位拿掉）
+    assert 0.0 <= g['place_untilt_deg'] <= tg.MAX_TILT
 
 
 # ---------------------------------------------------------------------------

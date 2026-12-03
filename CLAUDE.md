@@ -504,6 +504,31 @@ collision／plan_failed／exec_failed／canceled／moveit_down／internal）。�
     照實際手勢，粗的 b1（Ø8.3）大拇指在瓶身範圍內：手離瓶 1 cm 要掌心離瓶頂 40° 5.1（現在 2.2）、0° 9.5（現在 1）→ 模型說會壓在 b1 上，
     但瓶蓋比瓶身細、模型是整支圓柱，要問使用者是不是大拇指壓到 b1、瓶蓋多高多粗。② vision 的位置比假藥瓶前面（前 28～38 vs 25），
     補償 0.14×(前−14.5) 在前 38 補 3.4，前 40 附近只量過一點。請使用者在前 25／38 用測試區「移到藥瓶上方」填 1 量掌心離瓶頂（40° 應為 2.2）。
+  - **2026-12-03（使用者回報 12-02 實機）**：
+    ① 回 ready「右手沒回、左手動一下」：.200 log 12-02 21:53、21:55、12-03 10:14 都是右手放到 tray_1（手指朝外 40°）後直接轉回 ready
+    會掃到剛放好的 b1（`html_sp3_bottle_b1_placed↔rh_thumb_distal`，第 12/68 點）→ 退回 /arm_move 兩隻手一隻一隻：左手本來在 ready、被 bridge
+    微調動一下；右手到了 ready 的位置但手指朝外 75°（錄好的 7°），看起來不像 ready。22:0x 放手指朝 −30° 那次沒撞（看放置朝向）。
+    改（使用者選「先抬再轉＋只動那隻手」）：直接轉會撞就先原地往上抬（`ready_path.lift_first`，`LIFT_CM` 5／10／15，ChainIK 姿態不變，
+    某軸要轉 > 45° 不用）再轉，兩隻手一起、一樣 MoveIt 檢查；都不行才 /arm_move，只移不在 ready 的手（`_away_from_ready`），
+    到了再 `_path_go` 轉成錄好的 ready 姿勢。`_path_go` 回傳改成 (原因, 說明)，`_checked_path`／`_lifted` 拆出來。
+    離線：那組姿勢直接轉插進加厚藥瓶 1.1 cm、先抬 5 cm 離 +4.0（test_ready_path 加 3 項）；ArmClient.ready 假 MoveIt 6 種情況（scratchpad ready_fix/flow.py）。
+    ② 手腕往下鎖 40°（`grasp.tilt_deg` 40），網頁「手腕往下」欄位拿掉（/manip/tilt 還在，ros2 topic pub 可臨時改）。
+    ③ 放下回正 `place_untilt_deg` 15 → 20（抓 40° → 放 20°）。
+    ④ 測試區停的位置偏右前 = 抓取中心讓掌心往回退（右手手指 −50° 前 +1.1、右 +1.3）。使用者問要用 vision 參數調還是每罐給偏移 →
+    偏移是手的形狀、不是每罐不同（b1～b4、瓶蓋差 0.8 內）；一直往同一方向偏是校正問題。使用者選「全部掌心對準」→ `grip_center_cm` [0, 0, 0]
+    （任務、測試區一樣；要微調只改這組）。①～④ 實機都還沒測。
+  - **2026-12-03 下午（實機 14:43 b1、14:47 b2，dry_run:=vision）**：
+    ① b1 回 MAN-E-002：其實已經放好、手張開了，是「放下後抬起」被 bridge 拒（手腕 20°、手指 +0° 在模擬掌心高 105.4 轉不到；
+    挑朝向時只檢查上方 → 放下 → 回上方，b1 高，放開後要抬到比上方高 3.4 cm）。改（使用者選）：task_manager `_place_yaws`
+    把抬起那點一起檢查（route [1, 0, 2]，那次會挑 −30／−10／20／40），三點都不行照原本挑、放開後只抬回上方；抬起被拒
+    （TILT_RETRY 那幾種）只記警告、照常回 ready，result.message 附「放下後抬起沒做到」；exec_failed／取消／急停照常失敗。
+    ② b2 放下偏右前（使用者看到「右上」）= 夾住後藥瓶在抓取中心，放下 20° 時在掌心前 2.4、大拇指側 1.7（左手大拇指在右邊）。
+    改（使用者選「只在放下時補償」）：新設定 `grasp.place_grip_center_cm` [4.5, 1.7, 4.2]（沒寫 = 跟 grip_center_cm 一樣），
+    放下、放開後抬起、挑放置朝向、clear_top、untilt_dz 都用它（ArmClient 各函式 `place=True`）；抓取、測試區維持掌心對準。
+    pose_mode 改成抓或放有抓取中心都算。實機還沒測；放下後請量瓶子中心離 tray 標記偏多少再調這組。
+    ③ 抓起後的停頓（使用者問）：抬起到了 → 等實機停穩＋讀壓力確認夾住 ~2.5 秒 → 挑放置朝向 1.2～1.6 秒（同一個 tray 第二次有快取 0 秒；
+    12-02 以來最久 6.1 秒）→ bridge 找姿勢、路 2～3 秒才開始動 → 手停著約 6～7 秒。log「抬起開始 → 5 放置」3.2～5.8 秒、最久 9.2。
+    可以省的：放置朝向在抓取前（或手在動的時候）先算好，省 ~1.5 秒（還沒做）。
   - 程式：`tilt_grasp.py`（tilted_R、extra_height_m、feasible_yaws、order_yaws、load_kinematics）；adapters ArmClient `tilt`、
     `tilt_extra_cm`、`tilt_yaws`、`move_pose`（/arm_ik_mode full → /arm_ik_arm 這隻手 → 0.3 秒後 /arm_ik_target，做完 /arm_ik_arm auto）、
     `move_tilted`；grasp_plan `raised`；task_manager `/manip/tilt`（0～60，**任務執行中不改**：預抓和抓取姿態要一樣）、status `tilt`、

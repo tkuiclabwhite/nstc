@@ -513,26 +513,38 @@ class TaskManager(Node):
                 self.get_logger().warning(f'[{g.task_id}] 抓取失敗，重試：{e}')
                 self._back_off()
 
+        retreat_note = ''
         if g.place_target:
             tgt = self.cfg['place_targets'][g.place_target]
             approach = tgt.get('approach', 'top')
             above, place = grasp_plan.place_poses(tgt, gc, size, approach)
             tilted = self._grasp_tilt is not None and approach == 'top'
             note = ''
+            p_tilt = 0.0
             if tilted:
                 # 抓的時候手腕往下：藥瓶在手上的相對位置一樣（掌心在瓶頂上方多抬 extra）。放下時手腕回正一點（放下回正，
                 # 2026-12-02 實機：用抓的角度放，瓶子斜斜的），藥瓶當成從抓取中心直直掛著，角度改了掌心高度跟著改（tilt_grasp.untilt_dz_cm）；
-                # 手指水平朝向可以不一樣（藥瓶對垂直軸對稱），照放置點重新挑
+                # 手指水平朝向可以不一樣（藥瓶對垂直軸對稱），照放置點重新挑。水平用放下的抓取中心對準放置點（place=True）
                 g_tilt, g_extra = self._grasp_tilt
                 p_tilt = tilt_grasp.place_tilt(g_tilt, self.arm.place_untilt)
-                dz = g_extra + tilt_grasp.untilt_dz_cm(poses.arm, g_tilt, p_tilt, self.arm.grip_m(poses.arm))
+                dz = g_extra + tilt_grasp.untilt_dz_cm(poses.arm, g_tilt, p_tilt, self.arm.grip_m(poses.arm, place=True))
                 above, place = above + [0.0, 0.0, dz], place + [0.0, 0.0, dz]
-                yaws = self.arm.tilt_yaws(self, poses.arm, [place, above], route=[1, 0, 1], tilt=p_tilt)   # 上方 → 放下 → 抬回上方
+            # 放開後抬到手（照外形、手指伸直）離瓶頂 place_retreat_cm 再走（2026-12-02 實機：回 ready 掃到剛放好的藥瓶）：
+            # 手腕往下時指尖在掌心下方 6～7 cm，只抬 lift_cm（5）手指還在瓶子兩側。藥瓶放開後掉到放置面上
+            bottom = np.asarray(tgt['pos_cm'], float)
+            h_cm = float(size[2]) * 100.0
+            retreat = np.array(above, dtype=float)
+            if approach == 'top':
+                z = bottom[2] + h_cm + self.arm.clear_top_cm(poses.arm, p_tilt, size,
+                                                              gc.get('place_retreat_cm', 3.0), place=True)
+                retreat[2] = max(retreat[2], z)
+            if tilted:
+                yaws, retreat = self._place_yaws(poses.arm, place, above, retreat, p_tilt)
                 if p_tilt != g_tilt:
                     note = f'（手腕往下 {g_tilt:g}° → {p_tilt:g}° 放下）'
             self._feedback(5, 0, f'移到 {g.place_target} 上方{note}')
             if tilted:
-                yaw = self.arm.move_tilted(self, above, poses.arm, yaws, '移到放置點上方', tilt=p_tilt)
+                yaw = self.arm.move_tilted(self, above, poses.arm, yaws, '移到放置點上方', tilt=p_tilt, place=True)
                 if p_tilt != g_tilt:
                     # MoveIt 裡手上的藥瓶是抓的時候掛上去的（跟著手轉了），重新掛成直立：瓶底在放置面上方 place_gap + lift
                     c = np.asarray(tgt['pos_cm'], float) + [0.0, 0.0, gc.get('place_gap_cm', 1.0) + gc['lift_cm']
@@ -547,24 +559,24 @@ class TaskManager(Node):
             self.arm.set_obstacles(self, grasp_plan.scene(self.cfg, self._others,
                                                           table_top_margin_cm=gc['place_table_margin_cm']))
             if tilted:
-                self.arm.move_tilted(self, place, poses.arm, [yaw], '放下', tilt=p_tilt)
+                self.arm.move_tilted(self, place, poses.arm, [yaw], '放下', tilt=p_tilt, place=True)
             else:
                 self.arm.move(self, place, approach, poses.arm, '放下')
             self.hand.open(self, poses.arm)
             self.arm.detach(self)
-            # 放開後抬到手（照外形、手指伸直）離瓶頂 place_retreat_cm 再走（2026-12-02 實機：回 ready 掃到剛放好的藥瓶）：
-            # 手腕往下時指尖在掌心下方 6～7 cm，只抬 lift_cm（5）手指還在瓶子兩側。藥瓶放開後掉到放置面上
-            bottom = np.asarray(tgt['pos_cm'], float)
-            h_cm = float(size[2]) * 100.0
-            retreat = np.array(above, dtype=float)
-            if approach == 'top':
-                z = bottom[2] + h_cm + self.arm.clear_top_cm(poses.arm, p_tilt if tilted else 0.0, size,
-                                                              gc.get('place_retreat_cm', 3.0))
-                retreat[2] = max(retreat[2], z)
-            if tilted:
-                self.arm.move_tilted(self, retreat, poses.arm, [yaw], '放下後抬起', tilt=p_tilt)
-            else:
-                self.arm.move(self, retreat, approach, poses.arm, '放下後抬起')
+            try:
+                if tilted:
+                    self.arm.move_tilted(self, retreat, poses.arm, [yaw], '放下後抬起', tilt=p_tilt, place=True)
+                else:
+                    self.arm.move(self, retreat, approach, poses.arm, '放下後抬起')
+            except TaskError as e:
+                # 藥瓶已經放好了，抬起被拒絕（到不了、會撞、找不到路）不算任務失敗：照常回 ready（直接轉會撞到就先往上抬、
+                # 再不行交給 moveit_bridge 規劃）。2026-12-03 實機 b1：放好、手張開後抬起被拒，整個任務回 MAN-E-002。
+                # 執行到一半失敗（exec_failed）、取消、急停照常往上丟（實機已經停了）
+                if not any(r in e.detail for r in adapters.ArmClient.TILT_RETRY):
+                    raise
+                self.get_logger().warning(f'[{g.task_id}] 放下後抬起沒做到（藥瓶已經放好，直接回預備姿勢）：{e}')
+                retreat_note = f'（放下後抬起沒做到：{e.detail}）'
             # 放好的藥瓶放回場景當障礙物（放開時 detach 會把它從 MoveIt 整個拿掉）：回 ready 直接轉過去的路線檢查才看得到它，
             # 會撞到就改交給 moveit_bridge 規劃繞開。下一個任務開始時場景重放，就不在了
             placed = (f'{g.bottle_class}_placed', grasp_plan.from_meas(bottom + [0.0, 0.0, h_cm / 2], self.cfg['frames']), size)
@@ -574,7 +586,23 @@ class TaskManager(Node):
         self.get_logger().info(f'[{g.task_id}] 回到預備姿勢：{self.arm.ready(self)}')
         self._holding = None if g.place_target else poses.arm
         held = '' if g.place_target else '（沒有放置點，藥瓶還在手上）'
-        return f'{poses.arm} 手 {g.bottle_class} → {g.place_target or "—"}{held}'
+        return f'{poses.arm} 手 {g.bottle_class} → {g.place_target or "—"}{held}{retreat_note}'
+
+    def _place_yaws(self, arm, place, above, retreat, tilt):
+        """放置時手指要朝哪（ArmClient.tilt_yaws）：上方 → 放下 → 放開後抬起 都要做得到。回傳 (朝向, 抬起的位置)。
+        2026-12-03 實機 b1：原本只檢查上方、放下，挑到手指朝前；放開後要抬到手離瓶頂 place_retreat_cm（比上方高 3.4 cm），
+        手腕往下 20°、手指朝前在那個高度轉不到，bridge 拒絕。沒有一個朝向三點都行：照原本只看上方、放下挑，放開後只抬回上方。"""
+        if retreat[2] > above[2] + 0.5:
+            try:
+                return (self.arm.tilt_yaws(self, arm, [place, above, retreat], route=[1, 0, 2], tilt=tilt, place=True),
+                        retreat)
+            except TaskError as e:
+                if e.code != OUT_OF_RANGE:
+                    raise
+                self.get_logger().warning(f'放開後抬到掌心高 {retreat[2]:.1f} cm 的話手指朝哪都不行（{e.detail}），'
+                                          f'放開後只抬回上方 {above[2]:.1f} cm')
+        return (self.arm.tilt_yaws(self, arm, [place, above], route=[1, 0, 1], tilt=tilt, place=True),
+                np.array(above, dtype=float))
 
     def _pick(self, g, retry):
         self._feedback(0, retry, f'找 {g.bottle_class}')

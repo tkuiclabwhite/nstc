@@ -246,3 +246,80 @@ def test_time_path_accel_override():
     assert acc <= 1.5 * 1.15
     assert np.allclose(V1[0], 0) and np.allclose(V1[-1], 0)
     assert rp.describe({'left': stairs(), 'right': stairs()}, 50, 1.5).endswith('（速度 50）')
+
+
+# ---------------------------------------------------------------------------
+# 回 ready 直接轉會撞到 → 先原地往上抬再轉（lift_first，2026-12-03）
+# ---------------------------------------------------------------------------
+HERE = os.path.dirname(__file__)
+ARM = os.path.join(HERE, '..', '..', 'armpackage')
+ARM_SCRIPTS = os.path.join(ARM, 'armpackage', 'scripts')
+URDF = os.path.join(ARM, 'seven_axis_arm_urdf', 'urdf', 'seven_axis_arm_urdf.urdf')
+LIMITS = os.path.join(ARM, 'seven_axis_arm_moveit_config', 'config', 'joint_limits.yaml')
+
+
+@pytest.fixture(scope='module')
+def placed_scene():
+    """2026-12-03 10:14 .200 log：右手放 b1 到 tray_1（手腕往下 25°、手指朝外 40°）、放開抬起後直接轉回 ready，
+    拇指掃到剛放好的藥瓶。用 bridge 記的姿態（掌心模擬 前 38.8、右 25.1、高 103.9，quaternion）逆解出會撞的那組姿勢。"""
+    if not os.path.exists(os.path.join(ARM_SCRIPTS, 'kinematics.py')) or not os.path.exists(URDF):
+        pytest.skip('找不到 armpackage')
+    from sp3_task_manager import grasp_plan as gp
+    from sp3_task_manager import tilt_grasp as tg
+    from sp3_task_manager.arm_shape import ArmShape
+    shape = ArmShape(URDF, lambda pkg: os.path.join(ARM, pkg))
+    ik, joints, seeds = tg.load_kinematics('right', ARM_SCRIPTS, URDF, LIMITS)
+    x, y, z, w = 0.288, 0.793, -0.184, 0.505
+    R = np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                  [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                  [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+    fr = CFG['frames']
+    p = gp.from_meas([38.8, 25.1, 103.9], fr)
+    q, ok = ik.solve(p, np.radians([105, -3, 149, 65, -120, -49, -47]), R=R)
+    assert ok
+    size = (0.0829, 0.0829, 0.0923)
+    bottom = np.array(CFG['place_targets']['tray_1']['pos_cm'], float)
+    placed = gp.bottle_obstacle('b1_placed', gp.from_meas(bottom + [0, 0, size[2] * 50], fr), size,
+                                CFG['obstacles']['margin_cm'])
+    path_file = os.path.join(HERE, '..', 'config', 'ready_path.yaml')
+    if not os.path.exists(path_file):
+        pytest.skip('沒有錄好的 ready 路線')
+    rec, why = rp.load(path_file, CFG['ready_pose'])
+    assert why is None, why
+    end = rp.apply_adjust(rec, CFG['ready_pose'], shape, fr)['paths']['right'][-1]     # 錄好的右手 ready
+    return {'shape': shape, 'ik': ik, 'joints': joints, 'q': q, 'R': R, 'placed': placed, 'end': end,
+            'fq': tg.finger_q('right', CFG['hand']['open_pos'])}
+
+
+def _closest(sc, P):
+    from sp3_task_manager.arm_shape import distance
+    best = np.inf
+    for q in P:
+        qd = dict(zip(rp.joint_names('right'), q))
+        qd.update(sc['fq'])
+        best = min(best, distance(sc['shape'].points(qd, 'right'), sc['placed'])[0])
+    return best
+
+
+def test_lift_first_joint_order(placed_scene):
+    assert list(placed_scene['joints']) == rp.joint_names('right')       # ChainIK 的關節順序 = MoveIt 的名字順序
+
+
+def test_lift_first_clears_placed_bottle(placed_scene):
+    sc = placed_scene
+    q, end = sc['q'], sc['end']
+    assert _closest(sc, rp.direct(q, end)) < 0                           # 直接轉：插進加厚的藥瓶
+    P = rp.lift_first(sc['ik'], q, end, 0.05)
+    assert P is not None
+    assert np.allclose(P[0], q) and np.allclose(P[-1], end)
+    assert np.abs(np.diff(P, axis=0)).max() <= rp.SAVE_STEP + 1e-9
+    assert _closest(sc, P) > 0.02                                        # 先抬 5 cm：離加厚藥瓶 2 cm 以上
+    # 中間有一點是「掌心正上方 5 cm、姿態不變」（抬完、開始轉向 ready 的那一點）
+    T0 = sc['ik'](q)
+    up = [T for T in (sc['ik'](x) for x in P) if np.allclose(T[:3, 3], T0[:3, 3] + [0, 0, 0.05], atol=1e-3)]
+    assert up and np.allclose(up[0][:3, :3], T0[:3, :3], atol=1e-3)
+
+
+def test_lift_first_unreachable(placed_scene):
+    sc = placed_scene
+    assert rp.lift_first(sc['ik'], sc['q'], sc['end'], 1.0) is None       # 往上 1 m：逆解不到

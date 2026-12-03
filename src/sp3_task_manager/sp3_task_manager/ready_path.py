@@ -9,6 +9,7 @@
       同 moveit_bridge 回站姿的做法）；ready → 站姿 = 倒過來走。走之前把折線磨圓（smooth，2026-11-26），
       每 1.5° 問 MoveIt 會不會撞到（場景可能變了）：磨圓的會撞到就改走原本的折線，也會撞到就不走、改用原本的方法。
   手不在站姿也不在 ready（例如放完藥瓶）：先每顆馬達直接轉到 ready（一樣檢查碰撞），要回站姿就再接倒過來的路線。
+      直接轉會撞到（2026-12-03：放到 tray_1 後右手拇指掃到剛放好的藥瓶）就先原地往上抬（lift_first，LIFT_CM 依序試）再轉。
 """
 import datetime
 import os
@@ -83,6 +84,24 @@ def direct(qa, qb, step=SAVE_STEP):
     qa, qb = np.asarray(qa, float), np.asarray(qb, float)
     n = max(2, int(np.ceil(np.abs(qb - qa).max() / step)) + 1)
     return np.linspace(qa, qb, n)
+
+
+# 回 ready 直接轉會撞到時，先原地往上抬（姿態不變）再轉：依序試這幾個高度（cm）。2026-12-03 離線（放到 tray_1、手指朝外 40°、
+# 會掃到藥瓶的那組姿勢）：直接轉插進加厚藥瓶 1.1 cm，先抬 5 cm 離 +4.0、10 cm 離 +4.8
+LIFT_CM = (5.0, 10.0, 15.0)
+LIFT_MAX_JOINT = np.radians(45)   # 往上抬時任一軸要轉超過這麼多 = 逆解跳到別的姿勢（不是原地往上），不用（同 moveit_bridge SMALL_JOINT）
+
+
+def lift_first(ik, q, end, up_m):
+    """直接轉到 end 的另一條路：掌心先原地往上抬 up_m（m，姿態不變），再每顆馬達直接轉到 end。
+    ik = armpackage kinematics.ChainIK（工具點 = 掌心，關節範圍同 moveit_bridge；ik(q) = 掌心位姿 4×4）。
+    逆解不到、或某軸要轉超過 LIFT_MAX_JOINT 回 None。"""
+    q = np.asarray(q, float)
+    T = ik(q)
+    q1, ok = ik.solve(T[:3, 3] + np.array([0.0, 0.0, up_m]), q, R=T[:3, :3], q_rest=q)
+    if not ok or np.abs(q1 - q).max() > LIFT_MAX_JOINT:
+        return None
+    return np.vstack([direct(q, q1), direct(q1, end)[1:]])
 
 
 def merge(paths):

@@ -106,7 +106,7 @@
 		#btn-ready { background: #1565c0; color: white; }
 		.PoseBtn:disabled { opacity: 0.4; cursor: default; }
 		#speed { width: 64px; font-size: 18px; }
-		#tilt, #untilt { width: 64px; font-size: 18px; }
+		#untilt { width: 64px; font-size: 18px; }
 
 		/* 測試區 */
 		#t-result { margin: 8px 12px; min-height: 60px; white-space: pre-wrap; text-align: left; font-size: 15px;
@@ -158,10 +158,7 @@
 				<td style="padding-left:30px;" title="Dynamixel 單位，1～50（實機最多 50）。改了之後的任務、測試、Stand、Ready 都用這個；重開任務管理會回到設定檔的值">
 					速度 <input type="number" id="speed" min="1" max="50" step="1" onchange="setSpeed()">
 					<span id="speed-now" class="dim"></span></td>
-				<td style="padding-left:20px;" title="從上方抓時手腕往下（指尖往下）幾度，0 = 掌心正朝下。0～60，建議先試 30。掌心高度程式會自動加（手斜了要多抬的）；改了之後的任務和測試（移到座標「從上方」、移到藥瓶上方）都用這個；任務執行中不能改；重開任務管理會回到設定檔的值">
-					手腕往下 <input type="number" id="tilt" min="0" max="60" step="5" onchange="setTilt()"> °
-					<span id="tilt-now" class="dim"></span></td>
-				<td style="padding-left:10px;" title="放藥瓶時手腕回正幾度：放下時手腕往下 = 抓的角度 − 這個（最低 0）。用抓的角度放，瓶子會斜斜的。移到放置點上方的途中轉過去；執行中也可以改，下一次放下開始用；重開任務管理會回到設定檔的值">
+				<td style="padding-left:20px;" title="放藥瓶時手腕回正幾度（手腕往下的角度固定在設定檔 grasp.tilt_deg）：放下時手腕往下 = 抓的角度 − 這個（最低 0）。用抓的角度放，瓶子會斜斜的。移到放置點上方的途中轉過去；執行中也可以改，下一次放下開始用；重開任務管理會回到設定檔的值">
 					放下回正 <input type="number" id="untilt" min="0" max="60" step="5" onchange="setUntilt()"> °
 					<span id="untilt-now" class="dim"></span></td>
 				<td style="padding-left:20px;"><span id="state" class="st-OFF">沒有資料</span></td>
@@ -343,7 +340,6 @@
                 ws.send(JSON.stringify({ op: 'subscribe', topic: '/manip/status', type: 'std_msgs/String' }));
                 ws.send(JSON.stringify({ op: 'advertise', topic: '/manip/test_cmd', type: 'std_msgs/String' }));
                 ws.send(JSON.stringify({ op: 'advertise', topic: '/manip/speed', type: 'std_msgs/Float64' }));
-                ws.send(JSON.stringify({ op: 'advertise', topic: '/manip/tilt', type: 'std_msgs/Float64' }));
                 ws.send(JSON.stringify({ op: 'advertise', topic: '/manip/untilt', type: 'std_msgs/Float64' }));
                 ws.send(JSON.stringify({ op: 'subscribe', topic: '/manip/test_result', type: 'std_msgs/String' }));
                 ws.send(JSON.stringify({ op: 'subscribe', topic: '/manip/pose', type: 'std_msgs/String' }));
@@ -414,7 +410,6 @@
                 line.textContent = parts.join('　｜　') || '—';
             }
             renderSpeed();
-            renderTilt();
             renderUntilt();
             renderButtons();
         }
@@ -442,29 +437,8 @@
             el.blur();
         }
 
-        // 手腕往下（傾斜夾取）：送 /manip/tilt，任務管理記住、之後從上方抓都用；執行中任務管理不改，這裡先擋
+        // 手腕往下的角度固定在設定檔 grasp.tilt_deg（2026-12-03 使用者：鎖 40°，網頁欄位拿掉）
         var TILT_MIN = 0, TILT_MAX = 60;
-
-        function renderTilt() {
-            var el = document.getElementById('tilt'), now = document.getElementById('tilt-now');
-            var v = statusFresh() && lastStatus.tilt != null ? lastStatus.tilt : null;
-            now.textContent = v == null ? '' : '（目前 ' + v + '°）';
-            if (v != null && document.activeElement !== el) el.value = v;
-        }
-
-        function setTilt() {
-            var el = document.getElementById('tilt'), v = Number(el.value);
-            var back = function () { el.value = statusFresh() && lastStatus.tilt != null ? lastStatus.tilt : ''; };
-            if (el.value === '' || !(v >= TILT_MIN && v <= TILT_MAX)) {
-                alert('手腕往下要在 ' + TILT_MIN + '～' + TILT_MAX + ' 度（0 = 掌心正朝下）');
-                back();
-                return;
-            }
-            if (!statusFresh()) { alert('任務管理沒開，角度沒送出'); back(); return; }
-            if (lastStatus.state === 'BUSY') { alert('任務或測試還在執行，做完再改角度'); back(); return; }
-            if (!ctrlSend({ op: 'publish', topic: '/manip/tilt', msg: { data: v } })) { alert('沒連上 rosbridge，角度沒送出'); back(); return; }
-            el.blur();
-        }
 
         // 放下回正：送 /manip/untilt（放藥瓶時手腕往下 = 抓的角度 − 這個）。只在放下時用，執行中也可以改
         function renderUntilt() {
