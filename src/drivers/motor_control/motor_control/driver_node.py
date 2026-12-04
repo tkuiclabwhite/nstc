@@ -55,7 +55,7 @@ class DynamixelDriver(Node):
         super().__init__('dynamixel_driver_node')
         self.declare_parameter('baudrate', DEFAULT_BAUDRATE)
         # self.declare_parameter('ports', ['/dev/U2D2_P1','/dev/U2D2_P2','/dev/U2D2_P3']) 
-        self.declare_parameter('ports', ['/dev/U2D2_P1']) 
+        self.declare_parameter('ports', ['/dev/U2D2_P1','/dev/U2D2_P2']) 
         self.baudrate = self.get_parameter('baudrate').value
         self.port_list = self.get_parameter('ports').value
 
