@@ -155,8 +155,8 @@
 				<td><input type="button" id="estop-release" class="Button" value="解除急停" onclick="estop(false)"></td>
 				<td style="padding-left:30px;"><button type="button" id="btn-stand" class="PoseBtn" onclick="testCmd({cmd:'stand'})">Stand（手放下）</button></td>
 				<td><button type="button" id="btn-ready" class="PoseBtn" onclick="testCmd({cmd:'ready', arm:'both'})">Ready pose（舉到桌上）</button></td>
-				<td style="padding-left:30px;" title="Dynamixel 單位，1～50（實機最多 50）。改了之後的任務、測試、Stand、Ready 都用這個；重開任務管理會回到設定檔的值">
-					速度 <input type="number" id="speed" min="1" max="50" step="1" onchange="setSpeed()">
+				<td style="padding-left:30px;" title="Dynamixel 單位，1～80（實機最多 80）。改了之後的任務、測試、Stand、Ready 都用這個；重開任務管理會回到設定檔的值">
+					速度 <input type="number" id="speed" min="1" max="80" step="1" onchange="setSpeed()">
 					<span id="speed-now" class="dim"></span></td>
 				<td style="padding-left:20px;" title="放藥瓶時手腕回正幾度（手腕往下的角度固定在設定檔 grasp.tilt_deg）：放下時手腕往下 = 抓的角度 − 這個（最低 0）。用抓的角度放，瓶子會斜斜的。移到放置點上方的途中轉過去；執行中也可以改，下一次放下開始用；重開任務管理會回到設定檔的值">
 					放下回正 <input type="number" id="untilt" min="0" max="60" step="5" onchange="setUntilt()"> °
@@ -196,7 +196,7 @@
 					<td class="label">task_id</td>
 					<td align="left" colspan="3">
 						<input type="text" id="f-taskid" style="width:220px" placeholder="空白 = 送出時自動產生">
-						<span class="dim">空白就自動產生 T-年月日-時分；自己填要照 T-YYYYMMDD-NNNN</span>
+						<span class="dim">空白就自動產生 T-年月日-當天流水號；自己填要照 T-YYYYMMDD-NNNN</span>
 					</td>
 				</tr>
 			</table>
@@ -476,11 +476,23 @@
         var task = null;     // { id, ws, row, args, t0, accepted, done }
 
         function pad(n) { return (n < 10 ? '0' : '') + n; }
-        // 格式要是 T-YYYYMMDD-NNNN（goal.py TASK_ID_RE）；NNNN 跟任務管理自動產生的一樣用「時分」
+        // 格式要是 T-YYYYMMDD-NNNN（goal.py TASK_ID_RE）
+        // 2026-12-08 改成當天流水號：原本用「時分」，同一分鐘送兩個任務 task_id 就重複，任務紀錄分不開。
+        // 格式不能加秒（NNNN 只能 4 位）。流水號存在瀏覽器（localStorage），也看 /manip/status 看到的
+        // task_id（別的主控、別台電腦送的），取最大的 +1。
+        var seenSeq = {};     // { YYYYMMDD: 看過最大的 NNNN }
+        function noteTaskId(id) {
+            var m = /^T-(\d{8})-(\d{4})$/.exec(id || '');
+            if (m) seenSeq[m[1]] = Math.max(seenSeq[m[1]] || 0, parseInt(m[2], 10));
+        }
         function autoTaskId() {
             var d = new Date();
-            return 'T-' + d.getFullYear() + pad(d.getMonth() + 1) + pad(d.getDate()) + '-'
-                + pad(d.getHours()) + pad(d.getMinutes());
+            var day = '' + d.getFullYear() + pad(d.getMonth() + 1) + pad(d.getDate());
+            var key = 'sp3_task_seq_' + day, n = 0;
+            try { n = parseInt(localStorage.getItem(key) || '0', 10) || 0; } catch (e) { }
+            n = Math.min(Math.max(n, seenSeq[day] || 0) + 1, 9999);
+            try { localStorage.setItem(key, String(n)); } catch (e) { }
+            return 'T-' + day + '-' + ('000' + n).slice(-4);
         }
 
         function renderButtons() {
@@ -597,6 +609,7 @@
         function sendTask() {
             if (task && !task.done) return;
             var taskId = document.getElementById('f-taskid').value.trim() || autoTaskId();
+            noteTaskId(taskId);
             var args = {
                 task_id: taskId,
                 bottle_class: document.getElementById('f-bottle').value,
@@ -667,6 +680,7 @@
             var s = lastStatus;
             if (!s || ownActive()) return;
             if (s.task_id === 'TEST') return;          // 測試區的指令不算任務
+            noteTaskId(s.task_id);
             if (s.state === 'BUSY') {
                 if (!observed || observed.done) {
                     if (Date.now() - ownFinishedAt < 2000) return;     // 自己剛結束的任務，晚到的舊狀態

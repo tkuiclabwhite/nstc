@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Dual 7-axis arm + 2x Linker Hand O6 on the stand (7-axis arm assembly with stand). -->
+<!-- Dual 7-axis arm + 2x Linker Hand O6 on the stand + 3-DOF neck and head (ZED X Mini) + dual wrist-mounted RealSense D435 cameras.
+     Arms, hands and stand are unchanged from seven_axis_arm_urdf v2; the neck/head follows the arms and hands. -->
 <robot
   name="seven_axis_arm_urdf">
   <!-- base_link = the stand.  Origin at the midpoint between the two
@@ -2313,5 +2314,516 @@
       joint="lh_pinky_mcp_pitch"
       multiplier="0.89"
       offset="0" />
+  </joint>
+  <!-- ===== Neck (3x XM430-W350-R) + head with ZED X Mini =====
+       From the SolidWorks export "7-arm" of 2026-11-13 (stand assembly with the new head).
+       The stand in that export is identical to the one in this URDF (0.000 mm), so the head was
+       placed in base_link directly.  Chain: yaw (vertical XM430 on the stand plate) ->
+       pitch (XM430 held by its horn in the yaw bracket) -> roll (XM430 held by its horn in the
+       front/back neck plates) -> head bracket + ZED X Mini.
+       Zero pose = head upright, camera facing +X.  In the SolidWorks file the head sits at
+       yaw +42.96 deg, pitch -3.36 deg, roll -3.31 deg (URDF convention below).
+       Signs: neckYawJoint + = turn left; neckPitchJoint + = look down; headRollJoint + = tilt to the right.
+       Limits = collision-free range from the meshes (other joints at 0) minus 1 deg:
+       yaw stops on the two rear stand posts, pitch-up on the rear posts, pitch-down on the yaw
+       bracket, roll on the front neck plate.  Combined motions can hit earlier.
+       Masses: XM430-W350 82 g, ZED X Mini 150 g (datasheets); printed parts 1.10 g/cm3 solid. -->
+  <joint
+    name="neck_base_joint"
+    type="fixed">
+    <origin
+      xyz="0.00875 0 -0.022"
+      rpy="0 0 0" />
+    <parent
+      link="base_link" />
+    <child
+      link="neck_base_link" />
+  </joint>
+  <link
+    name="neck_base_link">
+    <!-- mass: XM430 A case 79.08 g, printed part 6 156.74 g -->
+    <inertial>
+      <origin
+        xyz="-0.0151506447 0.00135715036 -0.00315768525"
+        rpy="0 0 0" />
+      <mass
+        value="0.235818" />
+      <inertia
+        ixx="0.000589417"
+        ixy="4.22464e-06"
+        ixz="3.10076e-05"
+        iyy="0.000303359"
+        iyz="5.89683e-07"
+        izz="0.000739035" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="package://seven_axis_arm_urdf/meshes/neck_base_link_printed.STL" />
+      </geometry>
+      <material
+        name="neck_base_link_printed">
+        <color
+          rgba="0.792156863 0.819607843 0.933333333 1" />
+      </material>
+    </visual>
+    <visual>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="package://seven_axis_arm_urdf/meshes/neck_base_link_servo.STL" />
+      </geometry>
+      <material
+        name="neck_base_link_servo">
+        <color
+          rgba="0.15 0.15 0.15 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="package://seven_axis_arm_urdf/meshes/neck_base_link_printed.STL" />
+      </geometry>
+    </collision>
+    <collision>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="package://seven_axis_arm_urdf/meshes/neck_base_link_servo.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint
+    name="neckYawJoint"
+    type="revolute">
+    <origin
+      xyz="0 0 0.039"
+      rpy="0 0 0" />
+    <parent
+      link="neck_base_link" />
+    <child
+      link="neck_yaw_Link" />
+    <axis
+      xyz="0 0 1" />
+    <limit
+      lower="-0.965"
+      upper="0.965"
+      effort="4.1"
+      velocity="4.82" />
+  </joint>
+  <link
+    name="neck_yaw_Link">
+    <!-- mass: XM430 A horn/idler 1.77 g, XM430 A horn/idler 1.15 g, XM430 B horn/idler 1.77 g, XM430 B horn/idler 1.15 g, printed part 17 11.24 g -->
+    <inertial>
+      <origin
+        xyz="9.57412673e-07 0.000781580157 0.0107041417"
+        rpy="0 0 0" />
+      <mass
+        value="0.017086" />
+      <inertia
+        ixx="1.06583e-05"
+        ixy="7.99399e-12"
+        ixz="-7.50282e-11"
+        iyy="7.48866e-06"
+        iyz="-3.24406e-07"
+        izz="5.24015e-06" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="package://seven_axis_arm_urdf/meshes/neck_yaw_Link_printed.STL" />
+      </geometry>
+      <material
+        name="neck_yaw_Link_printed">
+        <color
+          rgba="0.792156863 0.819607843 0.933333333 1" />
+      </material>
+    </visual>
+    <visual>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="package://seven_axis_arm_urdf/meshes/neck_yaw_Link_servo.STL" />
+      </geometry>
+      <material
+        name="neck_yaw_Link_servo">
+        <color
+          rgba="0.15 0.15 0.15 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="package://seven_axis_arm_urdf/meshes/neck_yaw_Link_printed.STL" />
+      </geometry>
+    </collision>
+    <collision>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="package://seven_axis_arm_urdf/meshes/neck_yaw_Link_servo.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint
+    name="neckPitchJoint"
+    type="revolute">
+    <origin
+      xyz="0 0 0.035"
+      rpy="0 0 0" />
+    <parent
+      link="neck_yaw_Link" />
+    <child
+      link="neck_pitch_Link" />
+    <axis
+      xyz="0 1 0" />
+    <limit
+      lower="-0.588"
+      upper="1.873"
+      effort="4.1"
+      velocity="4.82" />
+  </joint>
+  <link
+    name="neck_pitch_Link">
+    <!-- mass: XM430 B case 79.08 g, XM430 C horn/idler 1.77 g, XM430 C horn/idler 1.15 g, printed part 16 15.87 g, printed part 18 15.94 g -->
+    <inertial>
+      <origin
+        xyz="-0.0101965018 2.61095906e-07 0.00487947222"
+        rpy="0 0 0" />
+      <mass
+        value="0.113812" />
+      <inertia
+        ixx="3.08973e-05"
+        ixy="3.52848e-10"
+        ixz="1.02394e-06"
+        iyy="5.82983e-05"
+        iyz="-1.59895e-11"
+        izz="4.76066e-05" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="package://seven_axis_arm_urdf/meshes/neck_pitch_Link_printed.STL" />
+      </geometry>
+      <material
+        name="neck_pitch_Link_printed">
+        <color
+          rgba="0.792156863 0.819607843 0.933333333 1" />
+      </material>
+    </visual>
+    <visual>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="package://seven_axis_arm_urdf/meshes/neck_pitch_Link_servo.STL" />
+      </geometry>
+      <material
+        name="neck_pitch_Link_servo">
+        <color
+          rgba="0.15 0.15 0.15 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="package://seven_axis_arm_urdf/meshes/neck_pitch_Link_printed.STL" />
+      </geometry>
+    </collision>
+    <collision>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="package://seven_axis_arm_urdf/meshes/neck_pitch_Link_servo.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint
+    name="headRollJoint"
+    type="revolute">
+    <origin
+      xyz="0 0 0.038"
+      rpy="0 0 0" />
+    <parent
+      link="neck_pitch_Link" />
+    <child
+      link="head_Link" />
+    <axis
+      xyz="1 0 0" />
+    <limit
+      lower="-0.699"
+      upper="0.699"
+      effort="4.1"
+      velocity="4.82" />
+  </joint>
+  <link
+    name="head_Link">
+    <!-- mass: XM430 C case 79.08 g, printed part 11 47.57 g, printed part 15 11.96 g, ZED X Mini 150.0 g, screw 33 5.74 g, screw 90 0.24 g, screw 91 0.24 g -->
+    <inertial>
+      <origin
+        xyz="0.0201979648 1.18208869e-05 0.0548616215"
+        rpy="0 0 0" />
+      <mass
+        value="0.294817" />
+      <inertia
+        ixx="0.000424118"
+        ixy="-5.2711e-09"
+        ixz="-0.000126439"
+        iyy="0.000389679"
+        iyz="-4.448e-08"
+        izz="0.000260723" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="package://seven_axis_arm_urdf/meshes/head_Link_printed.STL" />
+      </geometry>
+      <material
+        name="head_Link_printed">
+        <color
+          rgba="0.792156863 0.819607843 0.933333333 1" />
+      </material>
+    </visual>
+    <visual>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="package://seven_axis_arm_urdf/meshes/head_Link_servo.STL" />
+      </geometry>
+      <material
+        name="head_Link_servo">
+        <color
+          rgba="0.15 0.15 0.15 1" />
+      </material>
+    </visual>
+    <visual>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="package://seven_axis_arm_urdf/meshes/head_Link_camera.STL" />
+      </geometry>
+      <material
+        name="head_Link_camera">
+        <color
+          rgba="0.25 0.25 0.28 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="package://seven_axis_arm_urdf/meshes/head_Link_printed.STL" />
+      </geometry>
+    </collision>
+    <collision>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="package://seven_axis_arm_urdf/meshes/head_Link_servo.STL" />
+      </geometry>
+    </collision>
+    <collision>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="package://seven_axis_arm_urdf/meshes/head_Link_camera.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <!-- ZED X Mini: on the front glass, midway between the two lenses; X forward, Y left, Z up -->
+  <joint
+    name="urdf_zed_camera_center_joint"
+    type="fixed">
+    <origin
+      xyz="0.0531714209 8.47795651e-05 0.0761467857"
+      rpy="0 0 0" />
+    <parent
+      link="head_Link" />
+    <child
+      link="urdf_zed_camera_center" />
+  </joint>
+  <link
+    name="urdf_zed_camera_center" />
+  <!-- left lens, on the front glass -->
+  <joint
+    name="urdf_zed_left_camera_frame_joint"
+    type="fixed">
+    <origin
+      xyz="0.0531714209 0.0250847831 0.0761467814"
+      rpy="0 0 0" />
+    <parent
+      link="head_Link" />
+    <child
+      link="urdf_zed_left_camera_frame" />
+  </joint>
+  <link
+    name="urdf_zed_left_camera_frame" />
+  <!-- right lens, on the front glass -->
+  <joint
+    name="urdf_zed_right_camera_frame_joint"
+    type="fixed">
+    <origin
+      xyz="0.0531714209 -0.0249152239 0.07614679"
+      rpy="0 0 0" />
+    <parent
+      link="head_Link" />
+    <child
+      link="urdf_zed_right_camera_frame" />
+  </joint>
+  <link
+    name="urdf_zed_right_camera_frame" />
+
+  <!-- RealSense D435 and printed mount on the right wrist. -->
+  <link name="realsense_mount_link">
+    <inertial>
+      <origin xyz="0.02805022491833 0.02763645581725 0.01020923610724" rpy="0 0 0" />
+      <mass value="0.009867957758377" />
+      <inertia ixx="4.180802895176e-06" ixy="-7.289471885701e-11" ixz="9.425062473172e-11" iyy="2.670759548154e-06" iyz="1.29762798751e-06" izz="4.719047614068e-06" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="package://seven_axis_arm_urdf/meshes/realsense_mount.STL" />
+      </geometry>
+      <material name="realsense_mount">
+        <color rgba="0.792156862745098 0.819607843137255 0.933333333333333 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="package://seven_axis_arm_urdf/meshes/realsense_mount.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="realsense_d435_link">
+    <inertial>
+      <origin xyz="-0.0003714837835113 7.16765437007e-06 -0.000126543590544" rpy="0 0 0" />
+      <mass value="0.075" />
+      <inertia ixx="4.948122380414e-05" ixy="-1.926029330891e-08" ixz="1.325804663543e-08" iyy="6.716962941254e-06" iyz="-4.710529999749e-09" izz="5.016583088963e-05" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="package://seven_axis_arm_urdf/meshes/realsense_d435.STL" />
+      </geometry>
+      <material name="realsense_d435">
+        <color rgba="0.34 0.35 0.37 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="package://seven_axis_arm_urdf/meshes/realsense_d435.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="Rwrist1_to_realsense_mount" type="fixed">
+    <origin xyz="-0.0522097633534 -0.05428675075957 -0.06825795824802" rpy="0.0006831606030415 -0.01139680567804 -0.05904911611449" />
+    <parent link="Rwrist1_Link" />
+    <child link="realsense_mount_link" />
+  </joint>
+  <joint name="realsense_mount_to_d435" type="fixed">
+    <origin xyz="0.02793145711016 0.005070263773101 0.01103631292857" rpy="-2.284395878687 1.555298601851 2.427993145611" />
+    <parent link="realsense_mount_link" />
+    <child link="realsense_d435_link" />
+  </joint>
+
+  <!-- Matching RealSense D435 and mount on the left wrist. -->
+  <link name="left_realsense_mount_link">
+    <inertial>
+      <origin xyz="0.02805022491833 0.02763645581725 0.01020923610724" rpy="0 0 0" />
+      <mass value="0.009867957758377" />
+      <inertia ixx="4.180802895176e-06" ixy="-7.289471885701e-11" ixz="9.425062473172e-11" iyy="2.670759548154e-06" iyz="1.29762798751e-06" izz="4.719047614068e-06" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="package://seven_axis_arm_urdf/meshes/realsense_mount.STL" />
+      </geometry>
+      <material name="left_realsense_mount">
+        <color rgba="0.792156862745098 0.819607843137255 0.933333333333333 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="package://seven_axis_arm_urdf/meshes/realsense_mount.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <link name="left_realsense_d435_link">
+    <inertial>
+      <origin xyz="-0.0003714837835113 7.16765437007e-06 -0.000126543590544" rpy="0 0 0" />
+      <mass value="0.075" />
+      <inertia ixx="4.948122380414e-05" ixy="-1.926029330891e-08" ixz="1.325804663543e-08" iyy="6.716962941254e-06" iyz="-4.710529999749e-09" izz="5.016583088963e-05" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="package://seven_axis_arm_urdf/meshes/realsense_d435.STL" />
+      </geometry>
+      <material name="left_realsense_d435">
+        <color rgba="0.34 0.35 0.37 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="package://seven_axis_arm_urdf/meshes/realsense_d435.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="Lwrist1_to_realsense_mount" type="fixed">
+    <origin xyz="0.003790881229999 0.0575973880601 -0.06761858779586" rpy="0.0006831606030415 0.01139680567804 -3.082543537475" />
+    <parent link="Lwrist1_Link" />
+    <child link="left_realsense_mount_link" />
+  </joint>
+  <joint name="left_realsense_mount_to_d435" type="fixed">
+    <origin xyz="0.02817060441762 0.005070263773101 0.01103631292857" rpy="2.284395878687 1.555298601851 0.7135995079788" />
+    <parent link="left_realsense_mount_link" />
+    <child link="left_realsense_d435_link" />
   </joint>
 </robot>

@@ -9,6 +9,8 @@
   彎 30° 掌心會往下 6.5 cm、指尖往下約 12 cm（45°：9 cm、17 cm），藥罐才 8～9 cm 高，手掌壓進瓶蓋、指尖撞桌子。
 - 要多抬多少：用手的外形（手指伸直，demo_poses.hand_in_palm）算「手離瓶子 1 cm 時掌心要在瓶頂上方多高」，
   傾斜的減掉 0° 的（0° 維持現在調好的 palm_gap_cm）。手指張開的實際形狀跟 URDF 不一樣，所以留 tilt_extra_cm 讓人實測微調。
+  2026-12-08 起再跟「實際張開的手勢（open_pos）離瓶子 grasp.tilt_clear_cm」比、取高的（grasp_extra_m）：40° 時大拇指在掌心
+  後下方，粗的 b1 原本的高度手會碰到瓶子、把它推走。
 - 手指的水平朝向（掌心朝下時手指指哪）不影響夾法（藥罐是圓的），但手臂到不到得了要看它
   （掌心朝下時手指能轉的範圍很窄，見 CLAUDE.md pose_demo 一節）→ 用跟 moveit_bridge 一樣的 IK 找到得了的（find_yaws）。
   原本 36 個方向一個一個解（feasible_yaws，留著當對照），.200 忙的時候一次要 15～22 秒（2026-12-01 實測）；
@@ -40,6 +42,7 @@ MAX_TILT = 60.0          # 手腕往下最多幾度（網頁欄位、/manip/tilt
 YAW_STEP = 10.0          # 手指水平朝向每幾度試一次
 TRY_YAWS = 4             # 送給 moveit_bridge 最多試幾個朝向（被拒絕就換下一個）
 HAND_GAP_M = 0.01        # 算「要多抬多少」時，手離瓶子多遠
+TILT_CLEAR_M = 0.005     # grasp_extra_m：張開的手離瓶子多遠（設定檔 grasp.tilt_clear_cm 沒寫時用）
 # 掃手指朝向時 IK 早一點放棄（到不了的朝向每個起點都要跑到放棄，最花時間）。2026-12-01 離線比 18 種擺法：
 # 預設（stall 20、200 次）每個 2.4 秒（.200 上 9～10 秒）；這組 1.4 秒，第一個試的朝向 18 種都一樣，只少找到 2 個邊上的朝向
 SCAN_IK = {'stall': 8, 'iters': 120}
@@ -159,6 +162,20 @@ def extra_height_m(hand, arm, tilt_deg, size_m, gap_m=HAND_GAP_M, grip_m=None):
         return 0.0
     return max(0.0, standoff_top_m(hand, arm, tilt_deg, size_m, gap_m, grip_m)
                - standoff_top_m(hand, arm, 0.0, size_m, gap_m))
+
+
+def grasp_extra_m(hand, open_hand, arm, tilt_deg, size_m, palm_gap_m, clear_m=TILT_CLEAR_M, grip_m=None):
+    """抓取時掌心要比 palm_gap 多抬多少（m，≥ 0）：取下面兩個高的。
+    ① extra_height_m（手指伸直、跟 0° 比的相對值，2026-12-01 起的做法）。
+    ② 手腕往下時：照實際張開的手勢（open_hand = hand_in_palm(finger_q=open_pos)）、手離藥瓶 clear_m，掌心在瓶頂上方多高 − palm_gap。
+    為什麼加 ②（2026-12-08 實機）：40° 下手時手碰到藥瓶、把瓶子推走，b1 明顯可以再高 2～3 cm 還夾得到。伸直的模型看不到
+    大拇指橫擺 20 時大拇指在掌心後下方約 6.4 cm，粗的 b1（Ø8.3）掌心離瓶頂 1.8 時大拇指、四指根部都貼著瓶口邊緣；
+    clear 0.5 → b1 掌心離瓶頂 4.7（+2.9），b2～b4 ① 比較高（不變）。0° 不用 ②（0° 是使用者實測調好的 palm_gap，
+    張開的大拇指在粗瓶子的瓶身範圍裡、模型會要抬 9.5 cm，但實際是在瓶蓋旁邊）。"""
+    geo = extra_height_m(hand, arm, tilt_deg, size_m, grip_m=grip_m)
+    if tilt_deg <= 0 or open_hand is None:
+        return geo
+    return max(geo, standoff_top_m(open_hand, arm, tilt_deg, size_m, clear_m, grip_m) - float(palm_gap_m))
 
 
 def _circ(a, b):

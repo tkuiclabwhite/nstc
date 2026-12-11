@@ -899,6 +899,8 @@ class HandPackage(Node):
             'timeout': {s: max(0.5, float(d.get('timeout', 10.0))) for s in hands},
             'release_margin': int(clamp(int(d.get('release_margin', 80)),
                                         0, C.MASS_MAX)),
+            # 到門檻停下後往回鬆幾格（hand_config.GRIP_RELAX_MAX）
+            'relax': {s: int(clamp(int(d.get('relax', 0)), 0, C.GRIP_RELAX_MAX)) for s in hands},
             'started': {s: time.time() for s in hands},
             'frozen': {s: [False] * C.NUM_JOINTS for s in hands},
             'hit': {s: [False] * len(C.MASS_KEYS) for s in hands},
@@ -945,7 +947,7 @@ class HandPackage(Node):
         return {'mode': self._first(g, 'mode'), 'hands': list(g['hands']),
                 'threshold': self._first(g, 'threshold'),
                 'hit': g['hit'], 'frozen': g['frozen'], 'base': g.get('base', {}),
-                'elapsed': self._elapsed(g)}
+                'relax': g.get('relax', {}), 'elapsed': self._elapsed(g)}
 
     @staticmethod
     def _first(g, key):
@@ -993,6 +995,16 @@ class HandPackage(Node):
             # 到這裡才算做完，網頁的按鈕要到這一刻才解開
             self._exec_done(True)
 
+    @staticmethod
+    def _bad_base(mass):
+        """開始閉合前的壓力讀數能不能當零點（見 hand_config.GRIP_BASE_MAX）。可以回 ''，不行回原因。"""
+        if any(m < 0 for m in mass):
+            return f'讀數 {list(mass)} 有負值，感測器還沒回資料'
+        if any(m > C.GRIP_BASE_MAX for m in mass):
+            return (f'讀數 {list(mass)} 超過 {C.GRIP_BASE_MAX}，'
+                    f'感測器可能卡在舊值，或手指已經壓著東西')
+        return ''
+
     def _net_mass(self, side):
         """夾持用的壓力 = 讀數 − 開始閉合時的零點（沒有零點就用讀數）。"""
         mass = self.hw[side]['mass']
@@ -1023,13 +1035,14 @@ class HandPackage(Node):
             fresh = (self.hw[side]['mass'] is not None
                      and now - self.hw[side]['mass_stamp'] < C.GRIP_MASS_TIMEOUT)
             if g['phase'][side] == 'wait_touch':
-                if fresh:
+                bad = self._bad_base(self.hw[side]['mass']) if fresh else ''
+                if fresh and not bad:
                     g['phase'][side] = 'closing'
                     g['base'][side] = list(self.hw[side]['mass'])
                     self.get_logger().info(f'[夾持] {side} 壓力零點 {g["base"][side]}')
                     self.get_logger().info(f'[夾持] {side} 收到壓力資料，開始閉合')
                 elif now - g['started'][side] > C.GRIP_WAIT_TOUCH_TIMEOUT:
-                    self._grip_finish_hand(side, '等不到壓力資料')
+                    self._grip_finish_hand(side, f'壓力零點不合理，不夾：{bad}' if bad else '等不到壓力資料')
                 continue
             if not fresh:
                 # 夾持途中壓力斷掉就停。沒有回授還繼續閉合會把東西夾爆
@@ -1101,7 +1114,17 @@ class HandPackage(Node):
                 if any(g['hit'][side]):
                     names = [C.FINGER_NAMES[f] for f in range(len(C.MASS_KEYS))
                              if g['hit'][side][f]]
-                    self._grip_finish_hand(side, '壓力到門檻（' + ', '.join(names) + '）')
+                    why = '壓力到門檻（' + ', '.join(names) + '）'
+                    relax = g.get('relax', {}).get(side, 0)
+                    if relax > 0:
+                        # 凍結的軸（到門檻停下的）往開始時的位置退 relax 格；沒凍結的（握到目標的）不動
+                        back = [self._step_toward(new_pos[j], g['origin'][side][j], relax)[0]
+                                if g['frozen'][side][j] else new_pos[j] for j in range(C.NUM_JOINTS)]
+                        if back != new_pos:
+                            g['cmd'][side] = back
+                            self.set_target_pos(side, back)
+                        why += f'，往回鬆 {relax}'
+                    self._grip_finish_hand(side, why)
                 else:
                     self._grip_finish_hand(side, '閉合到目標位置')
 
@@ -1145,6 +1168,7 @@ class HandPackage(Node):
         g['frozen'][side] = [False] * C.NUM_JOINTS
         g['hit'][side] = [False] * len(C.MASS_KEYS)
         g['base'][side] = None
+        g.setdefault('relax', {})[side] = 0       # 動作序列的夾持不鬆
         g.setdefault('done', {}).pop(side, None)
         self.set_mass_subscription(True)
         self.get_logger().info(
@@ -1219,7 +1243,7 @@ class HandPackage(Node):
             # 不只回 active/reason —— stop_grip 存下來的那份快照（hit / frozen）
             # 也要一起送出去，網頁才看得到是哪根手指觸發停止的
             out = {'active': False, 'reason': g.get('reason', '')}
-            for k in ('mode', 'hands', 'threshold', 'hit', 'frozen', 'base', 'elapsed'):
+            for k in ('mode', 'hands', 'threshold', 'hit', 'frozen', 'base', 'relax', 'elapsed'):
                 if k in g:
                     out[k] = g[k]
             return out
@@ -1232,6 +1256,7 @@ class HandPackage(Node):
             'hit': g['hit'],
             'frozen': g['frozen'],
             'base': g.get('base', {}),
+            'relax': g.get('relax', {}),
             'elapsed': self._elapsed(g),
             'timeout': self._first(g, 'timeout'),
             # 兩手各夾各的時（動作序列），上面的單值不夠用，這裡給完整的

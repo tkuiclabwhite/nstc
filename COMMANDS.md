@@ -13,7 +13,7 @@ source ~/nstc/install/setup.bash
 
 ## 系統啟動（nstc.launch.py）
 
-ZED、手臂馬達 driver、motionpackage、雙手、影像處理 4 個節點、rosbridge 9090、web_video_server 8080、手臂 MoveIt + 橋接。
+ZED、兩腕 D435i、手臂馬達 driver、motionpackage、雙手、影像處理 4 個節點、rosbridge 9090、web_video_server 8080、手臂 MoveIt + 橋接。
 同一時間只能有一個程式開相機和 U2D2，不要再同時開 ros2_adult 的 `camera.launch.py`。
 
 ```bash
@@ -21,7 +21,13 @@ ros2 launch ~/nstc/launch/nstc.launch.py                 # 全部
 ros2 launch ~/nstc/launch/nstc.launch.py hands:=left     # 只接左手（right 同理）
 ros2 launch ~/nstc/launch/nstc.launch.py hands:=none     # 不開手
 ros2 launch ~/nstc/launch/nstc.launch.py arm:=false      # 不開手臂 MoveIt / 橋接
+ros2 launch ~/nstc/launch/nstc.launch.py wrist_cams:=none  # 不開兩腕 D435i（right／left 只開一顆）
+ros2 launch ~/nstc/launch/nstc.launch.py wrist_align:=false # D435i 不對齊（預設對齊：/right_wrist_cam/aligned_depth_to_color/image_raw，每顆 CPU ~57%）
 ```
+
+兩腕 D435i（2026-12-11 加，`src/drivers/wrist_cameras`，細節看它的 README）：右手 `/right_wrist_cam/…`、左手 `/left_wrist_cam/…`。
+第一次要先 build：`cd ~/nstc && colcon build --symlink-install --packages-select wrist_cameras 2>&1 | tee ~/build_wrist_cameras.log && source install/setup.bash`
+網頁看：`http://<機器 IP>:8080/stream?topic=/right_wrist_cam/color/image_raw&width=960&height=540`、深度看 `/right_wrist_cam/depth/colorized`。
 
 網頁：在桌機用 sftp 掛載 `~/nstc/web/` 直接開 html（IP 自動判斷）。
 Motion、ImageProcess、HandControl、HandMotion、HandTouch、RobotViewer。
@@ -109,6 +115,8 @@ ros2 topic pub --once -w 1 /arm_real_enable std_msgs/msg/Bool "{data: true}"
 
 網頁：在桌機的瀏覽器用 sftp 掛載打開 `~/nstc/web/RobotViewer.html`。實機每次停穩會記一行到 `~/.ros/arm_settle_log.csv`。
 
+開跟隨時（2026-12-09 起）real_arm_bridge 會先用「馬達正在撐的指令」對齊，不再往下掉；log「對齊中」那行會寫用了指令還是量到的角度、差幾刻度。
+
 ```bash
 # 開機自我檢查（只讀）：要在 nstc.launch.py 開之前跑，driver_node 開著會佔住 U2D2
 ros2 run armpackage self_check.py
@@ -120,11 +128,18 @@ ros2 run armpackage compliance.py status
 ros2 run armpackage compliance.py apply
 ros2 run armpackage compliance.py restore
 
+# 馬達反應延遲（階躍響應）：driver_node 開著、實機跟隨關著，另開 topic_logger 錄 /joint_states /joint_commands（arm7 RL 的工具，2026-12-07）
+python3 ~/arm7_rl/step_test.py             # 右手 7 軸各 ±60 刻度，約 40 s；--hz 20 用 20 Hz 發
+
 # 馬達方向校正：driver_node 開著、實機跟隨關著
 ros2 run armpackage jog_motor.py check right    # 左手：check left
 
 # 改了 URDF、STL 或網頁樣板（~/nstc/web/RobotViewer.template.html）之後，重新產生網頁
 ros2 run armpackage build_viewer.py
+
+# 2026-12-09 換新 URDF（頭＋兩腕 D435）：新 STL 要 build 才會進 install，之後重新產生網頁、重開 nstc.launch.py
+cd ~/nstc && colcon build --symlink-install --packages-select seven_axis_arm_urdf seven_axis_arm_moveit_config head_tf 2>&1 | tee ~/build_urdf_20261209.log && source install/setup.bash
+ros2 run armpackage build_viewer.py 2>&1 | tee ~/build_viewer_20261209.log
 ```
 
 ## 子三任務管理（sp3_task_manager）
@@ -196,6 +211,8 @@ ros2 launch sp3_task_manager task_manager.launch.py
 - 放置（2026-11-19 改）：`place_targets` 的「高」是放置面（tray 底面）離地多高，掌心高度依手上藥瓶的高度算，
   放開時瓶底在放置面上方 `grasp.place_gap_cm`（1 cm，實機）。放下那一步桌子上方加厚暫時改成 `grasp.place_table_margin_cm`（0.5），
   抬起後改回（實機跟隨開著時 moveit_bridge 也檢查實機的位置）。
+- 放置點（2026-12-08 加）：除了 tray_1／tray_2，桌上貼的標記點也是放置點，名稱 `R右_前`／`L右_前`（例 `R10_8` = 桌面右 10 前 8，`L` 是左手側鏡像），
+  共 24 個，見 `task_manager.yaml` 的 `place_targets`。放的手 = 抓的那隻手；`R12_35`／`L12_35` 到不了（測 MAN-E-002 用）。
 - 某隻手另外補高度：`grasp.arm_z_offset_cm`（2026-11-19 尺量後兩隻手都是 0；ready 路線另外用 `ready_pose.adjust_cm`）。只看模擬時任務管理每一步移動都自己補 0.17×前（實機跟隨開著時 moveit_bridge 會補），模擬的位置、可及範圍跟開實機跟隨時一樣。
 
 ```bash
@@ -318,12 +335,12 @@ Stand、Ready 都會先把桌子、小桌子放進場景再動。錄好路線後
 右上「測試」：不跑完整流程，**由任務管理執行**（要開著），帶同樣的場景（桌子、小桌子、其他藥瓶）與實機跟隨檢查：
 移到座標（桌面 cm 或 base_link m）、移到影像看到的某瓶瓶頂上方。失敗時會把手臂端的原因翻成白話
 （IK 到不了／找不到路／目標會撞到），結果也會寫「可及範圍表：範圍內／外」，順便驗證設定檔的可及範圍。
-控制列「速度」（Dynamixel 單位 1～50，實機最多 50）：改了按 Enter 或點別處就送出，之後的任務、測試、Stand、Ready 都用它，
+控制列「速度」（Dynamixel 單位 1～80，實機最多 80）：改了按 Enter 或點別處就送出，之後的任務、測試、Stand、Ready 都用它，
 旁邊「（目前 N）」是任務管理現在用的值。重開任務管理會回到設定檔 `grasp.arm_speed`（30）。
 RobotViewer IK 面板或 reach_test 改的速度，會在下一個任務／測試開始時被這個值蓋回。
 「座標」區：要抓的藥瓶中心、最後的掌心目標、左右手掌心（模擬、實機），各列 base_link 與桌面座標。
 
-`web/SP3TaskInterface.html`（導覽列 SP3Task）：送任務（task_id 空白自動產生 T-年月日-時分、timeout_s 預設 150）、看各階段進度與結果、
+`web/SP3TaskInterface.html`（導覽列 SP3Task）：送任務（task_id 空白自動產生 T-年月日-當天流水號（0001 起，存在瀏覽器）、timeout_s 預設 150）、看各階段進度與結果、
 `/manip/status`、取消、急停／解除急停。要先開 nstc.launch（rosbridge 9090）與任務管理。
 任務被拒絕（急停中、正在執行別的任務）時 rosbridge 不會回任何東西，網頁等 5 秒沒 feedback 就顯示「沒有回應」。
 別的主控（client_gui）送的任務也看得到進度與結果（看 `/manip/status` 的 feedback、last_message），但不能從網頁取消。
@@ -346,6 +363,18 @@ ros2 topic echo /manip/status
 # 急停／解除（-w 1：等訂閱的節點連上才送；只寫 --once 常常還沒連上就送出，訊息會掉）
 ros2 topic pub --once -w 1 /estop std_msgs/msg/Bool "{data: true}"
 ros2 topic pub --once -w 1 /estop std_msgs/msg/Bool "{data: false}"
+```
+
+```bash
+# 任務紀錄（2026-12-08，OKR Q2-8）：每個任務結束寫一筆，成功、失敗、取消都記（網頁測試區不記）
+# 位置：.200 的 ~/sp3_task_logs/tasks_YYYYMMDD.csv（Excel 開）、tasks_YYYYMMDD.jsonl（完整資料）；設定檔 log.dir 可改
+ls ~/sp3_task_logs/
+column -s, -t < ~/sp3_task_logs/tasks_$(date +%Y%m%d).csv | less -S
+```
+
+夾持測試自動記錄（手的系統開著時另開終端；在網頁夾，每次夾完自動記一列到 `~/sp3_task_logs/grip_YYYYMMDD.csv`，打 q 結束）：
+```bash
+python3 ~/nstc/src/handpackage/test/record_grip.py
 ```
 
 ```bash

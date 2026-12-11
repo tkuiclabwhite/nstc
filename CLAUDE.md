@@ -529,6 +529,45 @@ collision／plan_failed／exec_failed／canceled／moveit_down／internal）。�
     ③ 抓起後的停頓（使用者問）：抬起到了 → 等實機停穩＋讀壓力確認夾住 ~2.5 秒 → 挑放置朝向 1.2～1.6 秒（同一個 tray 第二次有快取 0 秒；
     12-02 以來最久 6.1 秒）→ bridge 找姿勢、路 2～3 秒才開始動 → 手停著約 6～7 秒。log「抬起開始 → 5 放置」3.2～5.8 秒、最久 9.2。
     可以省的：放置朝向在抓取前（或手在動的時候）先算好，省 ~1.5 秒（還沒做）。
+  - **2026-12-08（使用者要拍成果影片：手臂太慢；下垂壓到瓶子、停得偏前）**：先把本機拉成 .200 版本（別人 12-02～12-07 改的
+    driver depth 1、扭力狀態、handpackage、網頁；本機舊檔備份 `~/backup_local_before_pull_20261208`）。
+    ① 速度（使用者：bridge 跟馬達都要調）：卡的是 moveit_bridge 加速度 = MAX_ACC × 速度倍率（速度 30 → 0.3 rad/s²，30° 一趟 2.6 秒）。
+    改 moveit_bridge：`ACCEL` 1.5 固定（_timed）、MoveIt 規劃 acceleration scaling 1.0、`MAX_SPEED_CMD` 80（/arm_speed_cmd 超過不理）；
+    real_arm_bridge：`MAX_SPEED` 50 → 80，馬達 Profile Velocity = 速度 × `MOTOR_MARGIN` 1.5、最多 `MOTOR_MAX` 120（< Velocity Limit 128）。
+    實機是照模擬軌跡跟（50 Hz 送角度），不會比模擬快；馬達上限給餘裕是為了跟得緊。任務管理／網頁速度上限 1～80；grasp.arm_speed 仍 30
+    （沒問使用者，拍影片時網頁欄位自己調）。最後 10 cm 直線靠近（SLOW 0.3）、bridge 規劃 2～3 秒沒改。**實機還沒測**。
+    ② 位置校正（使用者選）：`grasp.arm_offset_cm` 每隻手 [前, 右, 高] = 實機偏多少（量到的直接填），ArmClient `_offset` 扣掉
+    （move、move_pose、tilt_yaws 都用；arm_z_offset_cm 照樣加；auto 兩隻手一樣才交給 bridge）。預設全 0，**等使用者量**
+    （測試區「移到藥瓶上方」填 1）。證據：12-08 15:01 第一次抓 b1 閉合到底，重試時影像看到 b1 被推了 5.6 cm（前 37.5 → 31.9）；
+    到位紀錄照馬達讀數只低 1～2、往後 0.5 → 偏前是模型固定偏差。注意：場景裡的瓶子位置不變、模擬的手偏移，旁邊瓶子的碰撞檢查會差同樣的量。
+    另：12-08 14:59 影像給 b1 前 45～47 時挑朝向算了 23.4／9.0 秒才判定到不了（不可及時慢，還沒處理）。
+    ③ 抓取高度改用實際手型（使用者：40° 下手手碰到藥瓶、把瓶子推走，b1 再高 2～3 cm 還夾得到；選「改用實際手型算」）：
+    多抬 = max(原本手指伸直跟 0° 比, 張開手勢 open_pos 離瓶子 `grasp.tilt_clear_cm` 0.5 時掌心離瓶頂 − palm_gap)，只在手腕往下時
+    （`tilt_grasp.grasp_extra_m`、adapters `_open_hand_pts`）。原因：伸直模型看不到大拇指（橫擺 20，40° 在掌心後下方 6.4 cm），
+    b1 原本掌心離瓶頂 1.8 時大拇指、四指根部貼著瓶口邊緣（模型 −0.1～0.3 cm）。40° 掌心離瓶頂 b1 1.8 → 4.7（左手 4.5），b2～b4 不變
+    （2.5／2.4／2.0，細瓶模型離 ~1 cm；實機若還會碰，先懷疑停的位置偏移 = arm_offset_cm）。b1 對 clear 很敏感（0.3 → 3.2、1.0 → 6.2）。
+    放下高度跟著（_grasp_tilt 存的就是這個多抬）。實機還沒測。
+    ④ 手指發給 MoveIt（使用者 16:1x：放完回 ready 沒考慮藥瓶、規劃沒算到靈巧手；選「照實際讀數發」）：16:01／16:02 log 其實有
+    `b1_placed`、錄好的路線也因為它不走（`rh_thumb_distal`），退回 /arm_move 由 bridge 規劃。**真正的原因：MoveIt 從來沒收到手指角度**
+    （URDF 22 個手指關節，ros2_control 沒有，沒人發 → 一直當伸直 0），open_pos 大拇指在掌心下方 MoveIt 看不到。
+    所有 MoveIt 請求都是 is_diff（只帶手臂 7 軸）→ 手指吃 move_group 目前狀態。改：adapters `FingerStates`（task_manager 開）訂
+    `/cb_<手>_hand_state`（.200 上 58 Hz，name = thumb_cmc_pitch…、0～255），照 tilt_grasp.finger_q 換成 URDF 手指關節（含被動）發
+    `/joint_states`（有變才發、最多 10 Hz，沒變每秒一次）；`hand.publish_finger_states` 可關。moveit_bridge 發給網頁的
+    `/ik_viewer/joint_state` 手指改用收到的值（網頁黃色手指會動）。其他訂 /joint_states 的（motionpackage、head_tf、網頁、real_arm_bridge、
+    reach_test／demo_replay 錄路徑）都能吃只有手指的訊息（跳過或累積）；ArmClient 錄 ready 路線時不記只有手指的那筆。
+    move_group log 沒有「狀態不完整」的警告（waitForCurrentState 看的是最新一筆的時間），所以多發手指不會讓它多等。
+    影響：手勢 open_pos 時 MoveIt 的大拇指變低 → 錄好的 ready 路線、bridge 直接轉、最後直線靠近被判會撞的可能變多（本來就是真的會撞）。
+    ⑤ 速度（使用者：不是要網頁能填超過 50，是問實機跟隨是不是拖慢）：說明現在本來就是「先算好、模擬跟實機同時動」，實機只落後
+    0.1～0.3 秒；模擬播多快是軌跡的速度／加速度，不經模擬直接送馬達也一樣。16:00:49 那次 52.6 秒：真的在動 ~22、停著計算 ~17
+    （挑朝向 3.9＋2.7、bridge 規劃 2＋4＋1、ready 路線檢查 2）、等停穩 0.8 × 8、手 ~4。使用者選三項：
+    - real_arm_bridge `STILL` 0.3 → 0.15、`SETTLE_TIME` 0.5 → 0.2（停穩 0.8 → ~0.35 秒），`/arm_real_status` 跟隨中改 10 Hz（`STATUS_FOLLOW`；
+      停穩可能比 bridge 回報「到了」早，任務管理只認回報之後的狀態，原本每秒一次會多等最多 1 秒）。
+    - task_manager `_prefetch_place`：挑完抓取朝向、移到預抓位置之前，另一條執行緒先算放置朝向（`_place_points` 從放置段拆出來），
+      放置時 `_join_prefetch` 後直接用快取；ArmClient `_calc_lock`（RLock）包住 tilt_yaws／clear_top_cm／tilt_extra_cm 的計算（重試時不同時用同一個 IK）。
+      本機假流程（真 ArmClient 計算＋假移動，scratchpad flow/flow.py）：放置時「算了 0.0 秒」、挑的一樣；重試也過。回 ready 的路線檢查要放開後的關節角，沒辦法先算。
+    - moveit_bridge `SLOW` 0.3 → 0.6（最後直線靠近、往後退開）。
+    16:26 .200 上有人跑 `timeout 280 python3 -m pytest -q test`（sp3_task_manager），同一段計算從 0.12（本機）變 5.3 秒、load 26 →
+    **實機在跑時別在 .200 跑單元測試**（我同步後跑的改成 nice）。實機都還沒測。
   - 程式：`tilt_grasp.py`（tilted_R、extra_height_m、feasible_yaws、order_yaws、load_kinematics）；adapters ArmClient `tilt`、
     `tilt_extra_cm`、`tilt_yaws`、`move_pose`（/arm_ik_mode full → /arm_ik_arm 這隻手 → 0.3 秒後 /arm_ik_target，做完 /arm_ik_arm auto）、
     `move_tilted`；grasp_plan `raised`；task_manager `/manip/tilt`（0～60，**任務執行中不改**：預抓和抓取姿態要一樣）、status `tilt`、
@@ -539,6 +578,134 @@ collision／plan_failed／exec_failed／canceled／moveit_down／internal）。�
     本機私有 domain + 假 moveit_bridge 測 ArmClient 送出順序、位置（含高度補償）、quaternion、collision 換朝向、exec_failed 不換。
     **.200 實機還沒測**。S3-05 狀態欄位多 `tilt`（文件要對）。.200 改前備份 `~/backup_20261201_tilt/`。
 
+- **任務紀錄（2026-12-08，使用者要的：OKR A1-2 Q2-8；文件 `~/Desktop/國科會計畫範例/SP3_文件工具包/docs/okr-sp3-quarterly.md`）**：
+  `task_log.py`（純 Python，test_task_log.py）。每個 /manip/pick_place 任務結束（成功／失敗／取消，goal 格式錯也記，task_id 用主控給的原始值）
+  寫一筆到 `log.dir`（預設 `~/sp3_task_logs`）的 `tasks_YYYYMMDD.csv`（UTF-8 BOM 給 Excel，巢狀欄位是 JSON 字串）＋`.jsonl`。
+  網頁測試區不記。欄位 `task_log.FIELDS`：result、error_code、message、bottle_class、arm_request／arm_used、place_target、retry_count、
+  fail_stage（失敗時停在哪個階段）、stage_times（各階段第一次進入的秒數）、bottle_cm、grasp_target_cm、grasp_palm_sim_cm／real_cm
+  （到抓取位置時 URDF FK，實機的看不到下垂）、grip_reason、hold_mass／base／total、tilt、place_tilt、speed、dry_run。
+  HandClient 多 `last_grip_reason`、`last_hold`。寫不了只記警告。本機全模擬節點（假 action）5 種情況驗過：成功、抓空、抬起沒夾住、
+  找不到、task_id 格式錯。12-08 第 1 組測試 14 筆全對（`~/nstc/TEST_Q2.md`）。
+  **網頁自動 task_id 改當天流水號**（12-08 使用者同意）：原本 T-年月日-時分，同一分鐘兩個任務會重複。格式 NNNN 只能 4 位不能加秒，
+  所以改成流水號（localStorage `sp3_task_seq_YYYYMMDD`，也看 /manip/status 看到的 task_id 取最大 +1）。client_gui 是總計畫 demo，
+  預設值固定 T-20261113-0001 沒改，連送要自己改。
+  **已知問題（還沒修）**：實機 `hold_base`（夾持壓力零點）會拿到舊值 —— linkerhand SDK 60 Hz 重發 CAN 收到的最後一筆，
+  感測器沒回時一直重發舊的，handpackage 用收到時間判斷新鮮度分不出來；`[-72]*5` = 從沒收到（12×6 個 −1）。
+  **12-08 已加防呆**（handpackage `_bad_base`、`hand_config.GRIP_BASE_MAX = 500`）：wait_touch 時讀數有負值或某指 > 500 就繼續等，
+  等到 GRIP_WAIT_TOUCH_TIMEOUT（2 s）還不合理就結束這隻手，原因「壓力零點不合理，不夾：…」→ 任務端 MAN-E-004（會重試）。smoke_grip 情境 19。
+  根本原因（SDK／CAN 壓感有時不更新）還沒查。
+  **夾持自動記錄** `src/handpackage/test/record_grip.py`（12-08，使用者「我只負責夾」）：聽 /hand/status，每次夾完記一列 → `~/sp3_task_logs/grip_YYYYMMDD.csv`；
+  開著時送 touch on 常駐壓感（看夾完 5 秒的壓力、輕拉會不會掉），結束送 off。藥瓶排程 b1,b2,b4 × 3；打 x 作廢、b2 跳瓶、q 結束。跑任務管理時別開（holding() 會把 touch 關掉）。
+  b3 不用（使用者 12-08）。
+  **到門檻後往回鬆**（12-08，使用者選的做法 A）：b2 軟、兩手都夾太緊（步長 3 也一樣；停下時拇指 6000 多 = 收太快＋壓感延遲多走幾格）。
+  handpackage grip 參數 `relax`（0～`GRIP_RELAX_MAX` 60，預設 0）：壓力到門檻結束時，凍結的軸往 origin 退 relax 格，原因加「，往回鬆 N」；
+  動作序列的夾持不鬆。網頁 HandControl「到門檻後鬆」欄位；任務管理 `hand.grip_relax: {b2: 0}`（依藥瓶，值等網頁試出來再填）；
+  record_grip.py 多 relax 欄。smoke_grip 情境 20。12-08 左手 b2 三筆標籤可能錯開（記錄裡有一筆 bb1 打錯字），要重測。
+  12-08 第 4 組做完（19 次全夾住）。b2 夾太緊：步長 3、relax 5/10/15、扭力 150/50 都沒解決，**使用者決定先不處理**（grip_relax 留 0）；
+  可能的後續：b2 改位置控制（收到剛碰到的位置就停）。第 5 組開始（b3 不用，Q2-5 變 3 瓶 × 2）。
+  5-1 做完（b1/b2/b4 成功，放下偏外 3～4.5、偏近 2.5～3；取消、急停 OK；抓空 MAN-E-004）。
+  5-2 做完：(±10,22)、40°，水平合計平均 1.9，前一致 +1.5；高度量到 18～22 vs 模型 10～13.9（約 +8，量測點待確認）。
+  5-3 做完（21:14～21:26）：6 種組合都成功；16 任務成功 6、MAN-E-003 × 7（5 次是抓空後重試時 5 秒看不到藥瓶）、MAN-E-002 × 1（(−40.5,31) 誤認）。
+  **改：最後一次抓取失敗也張開手**（_run 的重試迴圈，原本重試用完直接 raise，手握著停在桌上）。
+  **`retries.grasp` 1 → 2**（OKR A1-3 重試上限 ≤2；只有 MAN-E-004 抓取失敗才重試，找不到／到不了不重試）。
+  S3-03／S3-05 要對：重試次數 2、紀錄欄位與檔案位置。
+- **Q2 測試（2026-12-08 起）**：步驟 `~/nstc/TEST_Q2.md`（5 組），結果整理 `~/nstc/TEST_Q2_RESULTS.md`（給文件那邊；測了就更新）。
+  第 3 組測試點改用桌上 12 個標記＋左手鏡像，也加成放置點 `R右_前`／`L右_前`（24 個，`place_targets`）。影像原始資料 `~/Desktop/bottle_position_error.xlsx`（只在本機）。
+  12-08 第 3 組量完 → `grasp.arm_offset_cm` 右 [−1.6, 0.5, −1.1]、左 [−0.7, −1.6, −0.1]（固定偏移；右手偏差隨前變大，補不到的部分見 TEST_Q2_RESULTS.md Q2-2）。
+  使用者：b3 目前移除先不用（影像只測 b1、b2、b4；Q2-5 變 3 瓶 × 2）。
+
+## 馬達 driver `/joint_commands` 訂閱 depth 10 → 1（2026-12-07，使用者同意）
+
+- 原因：arm7 RL 實機測試劇烈抖動。階躍響應（每軸 ±60 刻度）量到「指令 → 馬達開始動」**~270 ms**，七軸都一樣；馬達本身上升 60–90 ms、幾乎不過衝。
+  driver 迴圈實際只有 ~37 Hz（timer 20 ms，但一輪讀＋發＋寫 ~27 ms），指令 50 Hz 進來 → 訂閱佇列塞滿 10 則 → 每輪拿到 10 則之前的目標。
+  同一測試改用 20 Hz 發 → ~115 ms（證實）。`_command_cb` 只更新最新 goal，depth 1 不影響 MoveIt / real_arm_bridge。
+- 改法：`driver_node.py` 一行（depth 10 → 1）。.200 是 symlink install，**不用 colcon build，重開 nstc.launch.py 就生效**。
+  改前 .200 與本機 md5 相同（c45e9ef3…，git 乾淨、無他人備份）；備份 .200 `~/backup_20261207_driver_depth/`、本機同名資料夾。
+- 還沒處理：depth 1 之後仍有 ~115 ms（預期 ~55 ms）。可能是 timer 20 ms 永遠逾期、讀→發→寫順序、return delay 500 µs（EEPROM，改要使用者決定）。
+  量測工具在 `~/isaac_projects/arm7/deploy/step_test.py`（只發 /joint_commands，實機跟隨要關），分析紀錄在 `~/arm_isaac_ws/WORKLOG.md`。
+
+## 開實機跟隨不再往下掉：同步改用「馬達正在撐的指令」（2026-12-09，使用者同意）
+
+- 原因：`real_arm_bridge._enable_cb` 開跟隨時把模擬對齊到**量到的角度**，之後送的指令 = 量到的；但量到的已被重力壓低
+  （只有 P 控制的穩態誤差，肩膀約 20～60 刻度）→ 新指令比馬達原本撐的目標低 → **每開一次跟隨手就往下掉一次**（ready、stand、arm7 RL 測試每點前後都會開關）。
+- 改法（只改 `armpackage/scripts/real_arm_bridge.py`）：多訂 `/joint_commands`，記每顆馬達最後收到的指令（自己或 rl_reach_node 發的）；
+  開跟隨時每隻手 7 顆的「指令 − 量到」都在 `HELD_TOL = 100` 刻度內 → 對齊到那組指令；有一顆超過（driver 重開過）或沒收過指令 → 照舊用量到的。
+  「對齊中」那句訊息會寫這次用哪一種、差多少。100 是暫定值，**要實測再調**（使用者）。
+- 改前本機與 .200 md5 相同（dff58741…，12-08 16:31）；備份本機 `~/nstc_backup_20261209_bridge/`。只過語法檢查；**12-09 16:13 實機測過**（arm7 REAL_TEST_11）：三次開跟隨都用指令對齊（差 23～42 刻度），開跟隨前後每軸 0～1 刻度、掌心 ≤ 0.5 mm（舊做法 ID 8 會降 41 刻度）。HELD_TOL 100 夠用。
+- 拿掉 MoveIt 之後（arm7 RL 常駐）就用不到這個；rl_reach_node 每個新目標也從量到的角度起算，同樣會掉一點，使用者目前沒感覺到、先不改。
+
+## 換新 URDF：頭（三軸脖子＋ZED）＋兩腕 RealSense D435（2026-12-09，使用者同意 A＋B 都做）
+
+- 來源：URDF 負責人給的 `seven_axis_arm_head_urdf_dual_realsense.zip`（桌機 ~/Desktop）。跟原本的比**只有新增**：手臂、手、支架的連桿、關節、網格完全一樣。
+  新增連桿 neck_base_link、neck_yaw_Link、neck_pitch_Link、head_Link、ZED 三個座標，兩腕的 realsense_mount_link／realsense_d435_link
+  （左手加 left_ 前綴）。新增關節 neckYawJoint／neckPitchJoint／headRollJoint（28／29／30 號，XM430）。D435 是使用者說**已經裝上**的，只當外形和質量（約 85 g）、不當感測器。
+- 改法：**檔名、套件名不變**（`seven_axis_arm_urdf/urdf/seven_axis_arm_urdf.urdf`，所有讀它的程式不用改路徑）：
+  `package://seven_axis_arm_head_urdf` → `seven_axis_arm_urdf`、robot name 改回 `seven_axis_arm_urdf`（要跟 SRDF 一樣），
+  URDF 裡的 ZED 座標改名 `urdf_zed_camera_center`／`urdf_zed_left_camera_frame`／`urdf_zed_right_camera_frame`：
+  相機 TF 照舊由 head_tf `neck_tf_publisher` 發（校正過、1 cm 內），同名會讓 zed_* 有兩個 parent。11 個新 STL 放進 meshes/（要 colcon build 才會進 install）。
+- SRDF 加 10 組 disable_collisions（681 → 691）：相鄰 8 組＋預設姿勢就碰到 2 組（D435 固定座和手掌重疊約 1 mm，兩個都鎖在第 7 軸）。
+  **沒加「永遠不會碰」的配對**，頭和手臂、D435 和其他東西照常檢查。`collisions_updater` 在桌機連兩個方塊都跑不完（卡住），
+  改用 FCL 照碰撞網格自己算（scratchpad coll.py）。站姿、ready（頭在基準刻度）時新連桿沒有其他碰撞；D435 在 ready 時比手掌最低處高 4.6 cm。
+- 脖子角度：`neck_tf_publisher` 順便把 neckYawJoint／neckPitchJoint／headRollJoint（rad，`neck_model.joint_angles`，同 TF 用的換算）
+  發到 `/joint_states`（最多 `joint_states_hz` 10 Hz，0 = 不發；三顆都有刻度就發，超出允許範圍也照發）。
+  它只在 bottle_localization（camera_tf:=head）開著時跑；**沒開時 MoveIt、robot_state_publisher 當脖子 0**（頭正、朝前，基準是低頭 29.9°），
+  RViz 頭的 TF 會缺。只有脖子的那筆：head_tf 自己（沒有 28/29/30 跳過）、網頁 Interface.js（沒有數字 ID 跳過）、real_arm_bridge、moveit_bridge 都不受影響；
+  任務管理錄 ready 路線原本「只有手指的不記」改成「要有手臂關節才記」（adapters `_arm_joint_set`）。
+- 網頁 RobotViewer：build_viewer.py 一個連桿可以有多個 `<visual>`（頭有 printed／servo／camera，原本只畫第一個）→ 放 `extra`；
+  樣板畫 extra、自碰撞提示（包圍盒）把「D435＋同一隻手的手腕、手掌、手指」和「脖子到頭各段」當相鄰（不然一直誤報）。headless 載入沒有錯誤。
+  **頭跟著轉（12-09 使用者：頭動了網頁沒跟著）**：頭部 28/29/30 走 Head_Topic、不在 /joint_commands，藍色的頭原本永遠朝前。
+  樣板訂 `/head_tf/status`（neck_tf_publisher 5 Hz，有刻度，超出允許範圍也有），照 `NECK_MOTORS`（build_viewer 從 head_tf/config/neck_head.yaml
+  讀 id／sign／zero_tick，`--neck` 可改）換角度，交給動畫迴圈約 0.2 秒轉過去；橘色幽靈有的話也轉。**沒開 vision.launch 時頭停在 0°**。
+  坑：動畫迴圈對沒初始化（animCurrent 沒有）的關節直接當成已到，所以第一次收到要先設 0。本機私有 rosbridge＋headless 假狀態測過（基準 → pitch 0.52、821 → 1.88）。
+- head_tf 測試的 URDF 改讀 armpackage 這份、`urdf_zed_camera_center`（原本讀 ~/nstc_ws/seven_axis_arm_head_urdf，桌機沒有就跳過 → 現在會真的比）。
+  `test_real_config_is_consistent` 本來就失敗（12-05 camera_extrinsics.yaml y 改成 0.0194，反推相機位置跟設計值差 1.9 cm > 1 cm），跟這次無關，沒動。
+- 驗過（本機）：check_urdf、SRDF 連桿名都在 URDF、MoveIt demo.launch 載入（You can start planning now）、sp3 單元測試 233、
+  head_tf 測試（除了上面那項）、neck_tf_publisher 私有 domain 餵假刻度（基準刻度 → 低頭 29.88°、roll 2.11°）。
+- 備份：本機 `~/nstc_backup_20261209_urdf/`（改前 10 檔＋從 .200 拉的 adapters.py、build_viewer.py、RobotViewer.template.html）；.200 `~/backup_20261209_urdf/`（改的 9 檔）。
+  12-09 晚推 .200（推前 md5 跟改前一樣，20 檔推完 md5 一致）；要 colcon build 三個套件、重產網頁、重開 nstc.launch.py。
+  **12-09 19:51～20:01 實機測過**：build OK、網頁 52 連桿、move_group 載入沒錯誤；/joint_states 有脖子三軸（基準刻度時 pitch 0.523）、
+  ZED TF 接得上；Ready 照錄好的路線兩隻手一起走（/execute_trajectory 6.3 秒 SUCCEEDED，沒退回規劃）、測試區左手移到點、Stand 都到位。
+  第一次檢查時頭部 29 號在 821（低頭 108°、像沒扭力垂下）→ 超出允許範圍、相機 TF 停發，轉回基準刻度就好（不是程式問題）。
+- **12-10 實機跟隨開不了**：「設定檢查沒過：RobotViewer.html 跟目前的樣板或 URDF 不一樣（改了沒重建）」——網頁其實是新的，
+  是 `self_check._web_built_from` 比對樣板時只認 URDF_LINKS／URDF_JOINTS／MESH_DATA，沒認 12-09 build_viewer 新加的 `__NECK_MOTORS__`。
+  補上（一行），.200 上 `self_check.py config` 六項全過。real_arm_bridge 只在啟動時檢查，要重開它。build_viewer 再加佔位符時 self_check 要一起改。
+- 還沒處理：sp3 `arm_shape.points()` 只收 `R`／`rh_`、`L`／`lh_` 開頭的連桿，D435（realsense_*、left_realsense_*）不在任務管理自己的離桌／避障檢查裡
+  （MoveIt 有）；D435 在手腕上方，掌心朝下時不是最低點，所以先不改。
+
+## 兩腕 RealSense D435i 加進 launch（2026-12-11，使用者要的）
+
+- 背景：之後 MoveIt 會全換成 RL（arm7，在做）、再之後做 VLA，所以手腕已裝 D435i。12-11 使用者用官方 rs_launch 開兩個 launch，
+  同時開系統約 20 Hz（`ros2 topic hz` 量影像，會偏低，要改量 camera_info）。
+- 新套件 `src/drivers/wrist_cameras`（ament_python）：`launch/wrist_cameras.launch.py`、`config/wrist_cameras.yaml`、`depth_view` 節點、README。
+  不 include rs_launch.py（參數全靠 LaunchConfiguration，兩顆會互相蓋），直接開 `realsense2_camera_node`、參數名照它。
+  序號寫 `_序號`（launch 會把純數字字串轉成整數、開頭 0 掉）；第二顆晚 `start_gap_s` 3 秒開（同一個 USB hub）。
+  `nstc.launch.py` 加 `wrist_cams:=both|right|left|none`（預設 both）。
+- 使用者決定（12-11）：右手 = camera1 = `048122070417`（`right_wrist_cam`）、左手 `844212070196`（`left_wrist_cam`）；
+  先不做 VLA，可能拿來辨識 → **畫質最高、深度開**（彩色 1920×1080×30、深度 1280×720×30，對齊關、`align:=true` 可開）；
+  位置校正之後再處理（`<name>_link` 還沒接到 URDF 的 `realsense_d435_link`；URDF 那個座標是 CAD 匯出的歪角度，不能直接當相機座標）；
+  網頁要看；RL 的事先不管。
+- IMU 使用者希望加（如果不吃資源）：IMU 本身很輕，但 AGX kernel 沒開 `CONFIG_HID_SENSOR_HUB`（12-11 再查還是沒有），apt 版讀不到，
+  要自己編 librealsense（FORCE_RSUSB_BACKEND，換掉兩顆相機的整個後端）→ 先關，要做另外決定。
+- 網頁：web_video_server 轉不了 16UC1；realsense 的 colorizer 會把深度主題整個換成彩色（深度值沒了）→ `depth_view` 另外發
+  `/<name>/depth/colorized`（JET、寬 640、10 Hz、0.1～2 m），**只有有人訂時才訂深度**。網頁看用 web_video_server 網址（README），還沒做進網頁。
+- 12-11 實機紀錄：預設參數（彩色 1280×720、深度 848×480）開了約 2 小時；15:03 兩顆同時斷線、14 秒後自己接回，cam2 之後 `Right MIPI error` ×2
+  （15:02 核心紀錄相機在 `usb 2-3.2`，之後在 `2-1.x`，應是換插孔）。ffmpeg image_transport 外掛的 libx264 錯誤是有人訂 ffmpeg 主題才出現。
+- 本機驗過：launch 邏輯（both／單顆／none／align、序號是字串、第二顆 TimerAction 3 秒、錯的 cams 報錯）、上色函式。**.200 還沒 build、沒實測**。
+- **12-11 19:2x 第一次實測**（build OK）：19:21:07～19:22:40 單開相機兩顆都起來；19:22:32 開 nstc.launch 時單開的那個還沒關 →
+  兩邊搶同一顆（右手 `Device or resource busy`、左手 16 秒斷 3 次），不是硬體問題；19:23:14～19:25:59 nstc.launch 單獨：兩顆一次就起來、沒斷線、
+  depth_view 有人看時有開關。**頻率不穩**：`ros2 topic hz` camera_info 每秒 3～30 張跳動（右彩色、左深度平均約 12～13），
+  那次 hz 從單開一路量到 nstc.launch，分不出各階段；load 16～18（12 核）。→ 寫了 `test/cam_rate_check.py`（每秒計數、時間戳掉幀、
+  realsense CPU%、對照 driver／手），launch 加 `color_profile:=`／`depth_profile:=` 臨時換解析度，請使用者分階段重量。
+- **12-11 19:5x 分階段重量**（第一次重量時終端機沒 source ~/nstc/install，.bashrc 只 source ros2_adult → 全部 package not found；
+  nstc.launch 改成 wrist_cams:=none 時不找 wrist_cameras）：彩色 1080p 只開相機 → 彩色 ~26、**深度 3 張／秒**（掉 76～78%），CPU 每顆 ~26%；
+  1080p＋整套系統更糟（7～18）；**彩色 720p＋整套系統（load 15）四路都 30、掉幀 ≤1%**，手 57 Hz 沒被拖慢（driver 0/30 顆馬達沒上電，沒比到）。
+  CPU 低卻掉幀 → 應是同一個 USB hub 頻寬（1080p YUYV 124 MB/s＋深度 55 MB/s，兩顆 ~360 MB/s）。**設定預設改彩色 1280×720**。
+  沒測：1080p 只開一顆（分辨頻寬或單顆限制）、兩顆分接不同 USB 埠、手臂動時斷線（馬達上電後再測，使用者）、網頁看。
+- **12-11 20:0x 對齊**（720p＋整套系統、align:=true）：六路（含 aligned_depth_to_color）都 29.9、掉幀 ≤1%，每顆 CPU 9% → **57%**，load 14.3、手 57 Hz。
+  nstc.launch 加 `wrist_align:=true|false`（空 = 照 yaml）。量測工具 `--align` 多量對齊那路。**使用者 12-11：預設打開對齊**（yaml align_depth.enable: true）。
+- 要測：兩顆認對左右手；camera_info 頻率（相機單開／加 nstc.launch／再加 vision.launch）；開跟不開比 load、driver /joint_states、
+  實機跟隨、手 60 Hz、YOLO fps；手臂全範圍動時斷線、MIPI error 次數；1080p 撐不住就降 1280×720；網頁彩色、深度看得到。
+
 ## 還沒做的
 
 1. task_manager.yaml 調完（見上一節）。`dry_run.fail` 已改回 `''`（2026-11-19）。
@@ -548,8 +715,15 @@ collision／plan_failed／exec_failed／canceled／moveit_down／internal）。�
 5. `src/head_tf` 第 4 階段：動態 TF（`neck_tf_publisher`）接到 bottle_localization，程式完成、桌機測過（2026-11-20），
    **等 .11 上實測**（步驟見 head_tf README「動態 TF」一節，要重新 build head_tf、bottle_localization）。
    同一批也加了 `vision.launch.py`、網頁 Vision、nstc.launch.py 關掉 ZED 的 TF。README 建置段已不用 source ros2_adult。
-6. 取放結果目前只在 result.message，沒有存檔（文件 S3-03「記錄取放結果」未完成）。
+6. ~~取放結果沒有存檔~~ → 2026-12-08 做了任務紀錄（見上面「任務紀錄」）。欄位要等總計畫的格式出來再對（OKR Q2-12）。
    使用者 2026-11-17 列為之後再做的：重試前先退開再辨識、放下後確認藥瓶放好、失敗或取消後的收尾。
+9. **重試時看不到藥瓶要先回 ready 再看（2026-12-08 使用者決定，已改，實機待測）**：5-3 抓空重試 5 次只成功 1 次，其餘是重新辨識 5 秒看不到
+   （`_run` 重試迴圈：`_back_off` 只張開手、手臂留在原地 → `_pick` 一開始 `vision.locate` 逾時 → MAN-E-003）。
+   要的行為：重試先原地看；看不到 → 先往正上方抬離藥瓶、回 ready（`arm.ready`）→ 再看一次；還看不到才 MAN-E-003。
+   寫在 TEST_Q2_RESULTS.md「已知問題」。改完要實機再測抓空重試（拿走或放偏藥瓶）。
+   **已改**：`task_manager._locate`（retry > 0 且 MAN-E-003 → `_clear_view` → 再 locate 一次）、`_clear_view`（移到 `_last_lift`
+   = 抓取那次的抬起點，手腕往下時用 move_tilted 同一手指朝向；抬不起來只警告、照樣 `arm.ready`）。`_last_lift` 在移到抓取位置後記。
+   模擬（全 dry_run＋替換 locate/grip）驗過：原地看得到不回 ready、看不到 → 抬離 → ready → 看到、都看不到 MAN-E-003、第一次看不到不回 ready。
 7. bottle_localization、med_detect 不是使用者負責的，沒驗證過；URDF 原點對齊是 URDF 負責人的事，不管。
 8. **桌緣位置對不上（2026-11-26 發現，還沒決定）**：影像那邊 11/25 實量 base_link 到桌緣 13.4 cm（右肩垂線到桌緣 14.8 − 肩在
    base_link 後 1.375，寫在 web/js/vision_core.js、camera_extrinsics.yaml 的註解），task_manager.yaml `table.edge_from_base_link_cm`

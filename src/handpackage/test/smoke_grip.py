@@ -3,7 +3,7 @@
 """夾持迴路測試：假扮兩隻 O6（state / info / 壓力），觀察節點送出的位置命令。
 
 不需要真的手。壓力值由測試直接設定（不做物理模擬），門檻跨越的時機才完全可控。
-涵蓋 18 組情境 / 61 項檢查：離線與無壓感時拒絕啟動、等不到壓力資料時絕對不動手、
+涵蓋 20 組情境 / 76 項檢查：離線與無壓感時拒絕啟動、等不到壓力資料時絕對不動手、
 each / any / anyhand / hold 四種模式、拇指兩軸共用壓力、釋放邊界、逾時、
 壓力中斷、過溫、手動介入、緊急停止、壓感訂閱的生命週期。
 
@@ -402,6 +402,58 @@ sim.mass['left'][2] = 140          # 比零點多 60 ≥ 50 → 觸發
 wait(0.5)
 fr = last_active().get('frozen', {}).get('left', [])
 chk('比零點多到門檻才凍結（any：整隻手）', len(fr) == NJ and all(fr), str(fr))
+stop_all(); sim.reset(); wait(0.5)
+
+print('\n=== 19. 壓力零點不合理就不夾（2026-12-08 實機零點 = −72 或上一次夾住的舊讀數）===')
+sim.clear(); sim.mass['left'] = [-72] * 5; sim.mass['right'] = [-72] * 5   # 感測器從沒回過資料
+p0 = list(sim.pos['left'])
+grip(mode='any', threshold=50, step=3, target=[0]*NJ)
+wait(1.0)
+chk('零點負的：停在 wait_touch 不動手', sim.pos['left'] == p0, f'{p0} -> {sim.pos["left"]}')
+wait(2.0)
+r = str(gstat().get('reason'))
+chk('零點負的：逾時後不夾', gstat().get('active') is not True and '零點不合理' in r and '負值' in r, r)
+stop_all(); sim.reset(); wait(0.5)
+sim.clear(); sim.mass['left'] = [362, 4666, 0, 2627, 0]; sim.mass['right'] = [0] * 5   # 卡在上一次夾住的讀數
+grip(mode='any', threshold=50, step=3, target=[0]*NJ)
+wait(3.0)
+r = str(gstat().get('reason'))
+chk('零點太大：左手不夾', 'left: 壓力零點不合理' in r and '超過' in r, r)
+chk('零點太大：右手照常夾', 'right: 閉合到目標位置' in r, r)
+stop_all(); sim.reset(); wait(0.5)
+sim.clear(); sim.mass['left'] = [-72] * 5
+grip(mode='any', threshold=50, step=3, target=[0]*NJ)
+wait(0.6)
+sim.mass['left'] = [0, 0, 60, 0, 0]          # 等待中感測器回來了
+chk('等待中讀數變合理就開始閉合', wait_closing(), str(gstat()))
+chk('零點用合理的那筆', (gstat().get('base') or {}).get('left') == [0, 0, 60, 0, 0], str(gstat().get('base')))
+stop_all(); sim.reset(); wait(0.5)
+
+print('\n=== 20. 到門檻後往回鬆 relax 格（2026-12-08 b2 軟瓶子夾太緊）===')
+sim.clear()
+grip(hand='left', mode='any', threshold=50, step=5, target=[0]*NJ, relax=12)
+chk('有進入閉合', wait_closing())
+wait(0.5)
+p_hit = list(sim.pos['left'])
+sim.mass['left'][0] = 300           # 拇指到門檻 → 整隻手停
+wait(0.6)
+r = str(gstat().get('reason'))
+chk('理由有寫往回鬆', '往回鬆 12' in r, r)
+chk('status 有 relax', (gstat().get('relax') or {}).get('left') == 12, str(gstat().get('relax')))
+stopped = list(sim.pos['left'])
+# 到門檻後最多再收一步（5），再退 12 → 每軸至少比到門檻時張開 5 以上
+chk('六軸都往回鬆了', all(b >= a + 5 for a, b in zip(p_hit, stopped)), f'{p_hit} -> {stopped}')
+stop_all(); sim.reset(); wait(0.5)
+sim.clear()
+grip(hand='left', mode='any', threshold=50, step=5, target=[0]*NJ)    # 沒給 relax = 不鬆
+chk('沒給 relax：有進入閉合', wait_closing())
+wait(0.5)
+p_hit = list(sim.pos['left'])
+sim.mass['left'][0] = 300
+wait(0.6)
+chk('沒給 relax：停在原地沒張開', all(b <= a for a, b in zip(p_hit, sim.pos['left'])), f'{p_hit} -> {sim.pos["left"]}')
+r = str(gstat().get('reason'))
+chk('沒給 relax：理由沒有往回鬆', '壓力到門檻' in r and '往回鬆' not in r, r)
 stop_all(); sim.reset(); wait(0.5)
 
 print('\n' + ('全部通過' if not fails else f'{len(fails)} 項失敗:\n  - ' + '\n  - '.join(fails)))

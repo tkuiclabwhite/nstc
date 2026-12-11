@@ -1,0 +1,56 @@
+# 兩腕 RealSense D435i 設定（wrist_cameras.launch.py 讀這份）
+#
+# 改完要 colcon build wrist_cameras（或用 config_file:=<路徑> 直接指這份原始檔，不用 build）。
+
+# 哪顆是哪隻手：用序號認（rs-enumerate-devices -s 看）。2026-12-11 使用者：右手是 camera1。
+# 序號前面加底線：launch 會把純數字字串當成整數、開頭的 0 會不見，realsense 節點認得「_序號」。
+cameras:
+  right:
+    name: right_wrist_cam        # 節點名 = 主題前綴（/right_wrist_cam/color/image_raw）= 座標前綴（right_wrist_cam_link）
+    serial_no: "_048122070417"
+  left:
+    name: left_wrist_cam
+    serial_no: "_844212070196"
+
+# 第二顆晚幾秒開：兩顆接同一個 USB hub，同時開比較容易有一顆初始化失敗
+start_gap_s: 3.0
+
+# 兩顆共用的 realsense2_camera 參數（名稱同官方 rs_launch.py）
+realsense:
+  # 使用者 2026-12-11：之後拿來辨識，畫質要最高、深度要開。D435i 彩色最高 1920x1080、深度最高 1280x720。
+  # 12-11 實測（test/cam_rate_check.py，各 60 秒）：彩色 1920x1080 兩顆一起開 → 只開相機時彩色 ~26 張、深度只剩 3 張／秒
+  # （掉 76～78%），加上整套系統更糟；realsense CPU 只有 ~26%，不是 CPU，應是同一個 USB hub 頻寬不夠。
+  # 彩色 1280x720 → 整套系統開著（load 15）四路都 30 張、幾乎不掉幀 → 用這個（目前兩顆一起能穩定的最高）。
+  rgb_camera.color_profile: "1280,720,30"
+  depth_module.depth_profile: "1280,720,30"
+  enable_color: true
+  enable_depth: true
+  enable_infra1: false
+  enable_infra2: false
+
+  # 深度對齊到彩色（辨識要用「彩色上某點的深度」時才需要）。apt 版沒有 CUDA、CPU 算。
+  # 12-11 實測 720p＋整套系統：開了四路照樣 30、對齊後也 30，每顆 CPU 9% → 57%（兩顆合計約 1.1 顆核心）。
+  # 預設開（使用者 2026-12-11）；launch 參數 align:=false（nstc.launch.py 是 wrist_align:=false）可以臨時關。
+  align_depth.enable: true
+  pointcloud.enable: false
+
+  # IMU：AGX 的 kernel 沒開 CONFIG_HID_SENSOR_HUB（2026-12-11 再查一次還是沒有），apt 版 librealsense 讀不到。
+  # 要用得自己編 librealsense（FORCE_RSUSB_BACKEND）。IMU 本身資料量很小，打開不太吃資源。
+  enable_gyro: false
+  enable_accel: false
+
+  # 相機內部的 TF（<name>_link → 各鏡頭 optical frame）。<name>_link 接到 URDF 的 realsense_d435_link 要等位置校正（之後處理）。
+  publish_tf: true
+
+  # 斷線後幾秒重試一次（官方預設 6）
+  reconnect_timeout: 6.0
+  # 等不到相機就一直等（-1）：沒接相機時節點不會結束，只會一直印找不到
+  wait_for_device_timeout: -1.0
+
+# 網頁看深度用：16 位元深度圖網頁（web_video_server）顯示不了 → depth_view 上色成彩色圖。
+# 只有網頁（或其他人）在看 /<name>/depth/colorized 時才訂深度、才算，沒人看不吃 CPU。
+depth_view:
+  width: 640        # 輸出寬度（高照比例），網頁看夠用
+  max_hz: 10.0      # 最多每秒幾張
+  min_m: 0.1        # 上色範圍（公尺），之外是黑色；手腕相機看桌面，2 m 以內就夠
+  max_m: 2.0

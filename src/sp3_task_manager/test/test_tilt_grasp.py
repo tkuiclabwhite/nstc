@@ -309,6 +309,20 @@ def test_raised():
     assert r.arm == p.arm and r.approach == p.approach and np.allclose(r.center, p.center)
 
 
+def test_arm_offset():
+    """位置校正（2026-12-08）：arm_offset_cm = 實機偏多少（扣掉），arm_z_offset_cm 照樣加；auto 兩隻手一樣才補。"""
+    pytest.importorskip('std_msgs')                                     # adapters 要 ROS（沒 source 時跳過）
+    from sp3_task_manager import adapters
+    ac = adapters.ArmClient.__new__(adapters.ArmClient)
+    ac.cfg = {'arm_offset_cm': {'right': [2.0, -1.0, -1.5], 'left': [0.0, 0.0, 0.0]}, 'arm_z_offset_cm': {'right': 0.5}}
+    assert np.allclose(ac._offset('right'), [-2.0, 1.0, 2.0])
+    assert np.allclose(ac._offset('left'), 0.0) and np.allclose(ac._offset('auto'), 0.0)
+    ac.cfg = {'arm_offset_cm': {'right': [2.0, 0.0, 0.0], 'left': [2.0, 0.0, 0.0]}}
+    assert np.allclose(ac._offset('auto'), [-2.0, 0.0, 0.0])
+    off = CFG['grasp']['arm_offset_cm']
+    assert all(len(off[a]) == 3 for a in ('left', 'right'))
+
+
 def test_config_defaults():
     g = CFG['grasp']
     assert g['tilt_extra_cm'] == 0.0
@@ -394,3 +408,65 @@ def test_clear_top_open_hand(arm, hands):
         if must_raise:
             assert new > old + 1.0
         assert max(old, new) >= old
+
+
+@pytest.mark.parametrize('arm', ['right', 'left'])
+def test_grasp_extra_open_hand(arm, hands):
+    """2026-12-08：40° 抓取高度也看實際張開的手勢（離瓶子 tilt_clear_cm）。b1 掌心離瓶頂 1.8 → 約 4.7，
+    細的 b2 維持伸直模型的值；0°、沒給張開手勢 = 原本的 extra_height_m。"""
+    straight, opened = hands[arm]
+    gap = CFG['grasp']['palm_gap_cm'] / 100.0
+    clear = CFG['grasp']['tilt_clear_cm'] / 100.0
+    old_b1 = tg.extra_height_m(straight, arm, 40.0, B1)
+    new_b1 = tg.grasp_extra_m(straight, opened, arm, 40.0, B1, gap, clear)
+    assert (gap + new_b1) * 100 == pytest.approx(4.7, abs=0.4) and new_b1 > old_b1 + 0.02
+    assert tg.grasp_extra_m(straight, opened, arm, 40.0, B2, gap, clear) == pytest.approx(
+        tg.extra_height_m(straight, arm, 40.0, B2))
+    assert tg.grasp_extra_m(straight, opened, arm, 0.0, B1, gap, clear) == 0.0
+    assert tg.grasp_extra_m(straight, None, arm, 40.0, B1, gap, clear) == pytest.approx(old_b1)
+    assert 0.0 <= CFG['grasp']['tilt_clear_cm'] <= 2.0
+
+
+# ---------------------------------------------------------------------------
+# 手指角度發給 MoveIt（2026-12-08，adapters.FingerStates）
+# ---------------------------------------------------------------------------
+def test_finger_states_parse_and_names():
+    pytest.importorskip('sensor_msgs')
+    from sp3_task_manager import adapters
+    FS = adapters.FingerStates
+    order = list(tg.HAND_JOINTS)
+    # SDK 的格式（.200 /cb_right_hand_state）：有名字照名字對，順序亂了也一樣
+    assert FS.parse(order, [250, 20, 250, 250, 250, 250]) == [250, 20, 250, 250, 250, 250]
+    assert FS.parse(order[::-1], [6, 5, 4, 3, 2, 1]) == [1, 2, 3, 4, 5, 6]
+    assert FS.parse([], [1, 2, 3, 4, 5, 6, 7]) == [1, 2, 3, 4, 5, 6]          # 沒名字照順序、多的不要
+    assert FS.parse([], [1, 2, 3]) is None
+    assert FS.parse([], [-5, 300, 0, 0, 0, 0])[:2] == [0.0, 255.0]            # 超出 0～255 夾回來
+    # 發出去的名字都是 URDF 的手指關節（含被動關節），左右各 11 個
+    if os.path.exists(URDF):
+        import xml.etree.ElementTree as ET
+        urdf_joints = {j.get('name') for j in ET.parse(URDF).getroot().iter('joint')}
+        assert FS.NAMES <= urdf_joints and len(FS.NAMES) == 22
+
+
+def test_finger_states_message():
+    pytest.importorskip('sensor_msgs')
+    from sp3_task_manager import adapters
+
+    class Clock:
+        def now(self):
+            class T:
+                def to_msg(self):
+                    return None
+            return T()
+
+    class Node:
+        def get_clock(self):
+            return Clock()
+    fs = adapters.FingerStates.__new__(adapters.FingerStates)
+    fs.node = Node()                                                          # 假的 JointState（stamp 不檢查型別）
+    fs._msg = lambda: type('M', (), {'name': [], 'position': [], 'header': type('H', (), {})()})()
+    m = fs.message({'right': [250, 20, 250, 250, 250, 250]})
+    q = dict(zip(m.name, m.position))
+    want = tg.finger_q('right', [250, 20, 250, 250, 250, 250])
+    assert q == pytest.approx(want) and all(n.startswith('rh_') for n in q)
+    assert q['rh_thumb_cmc_yaw'] > 1.0                                        # open_pos 大拇指橫擺過來

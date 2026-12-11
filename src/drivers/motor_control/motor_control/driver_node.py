@@ -83,7 +83,10 @@ class DynamixelDriver(Node):
         self.joint_pub       = self.create_publisher(JointState, '/joint_states', 10)
         self.velocity_pub    = self.create_publisher(JointState, '/joint_velocities', 10)
         self.current_pub     = self.create_publisher(JointState, '/joint_currents', 10)
-        self.joint_sub = self.create_subscription(JointState, '/joint_commands', self._command_cb, 10)
+        # depth 1（2026-12-07）：只要最新的目標。原本 10：迴圈只有 ~37 Hz（一輪 ~27 ms），指令 50 Hz 進來時佇列塞滿 10 則
+        # → 每輪拿到的是 10 則之前的目標，實測指令→馬達開始動 ~270 ms（rl_reach 實機因此劇烈抖動）；20 Hz 發 → ~115 ms。
+        # _command_cb 只是更新最新 goal，丟掉舊的不影響任何人（MoveIt / real_arm_bridge 也只要最新的）。
+        self.joint_sub = self.create_subscription(JointState, '/joint_commands', self._command_cb, 1)
         self.torque_sub = self.create_subscription(Int16MultiArray, '/set_torque', self._torque_cb, 10)
         self.head_sub = self.create_subscription(HeadPackage, 'Head_Topic', self._head_cb, 10)
 

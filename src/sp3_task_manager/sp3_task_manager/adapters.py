@@ -8,6 +8,7 @@
 """
 import json
 import os
+import threading
 import time
 
 import numpy as np
@@ -136,6 +137,7 @@ class ArmClient:
         self._valid_cli = node.create_client(GetStateValidity, '/check_state_validity', callback_group=cb_group)
         self._exec_gh = None       # 照路線走時 MoveIt 執行中的 goal（急停要取消）
         self._q_sim = {}           # MoveIt（假硬體）的關節角 {關節名: rad}
+        self._arm_joint_set = {n for a in rp.ARMS for n in rp.joint_names(a)}   # 兩隻手臂 14 軸的 URDF 關節名
         self._rec = None           # 錄路線時：[{手: 7 軸}]
         self.frames = cfg['frames']
         self._fk_shape = None      # URDF FK（ready_pose.adjust_cm 改路線用，第一次用到才讀）
@@ -153,6 +155,9 @@ class ArmClient:
         # 重開任務管理回到設定檔 grasp.place_untilt_deg
         self.place_untilt = float(self.cfg.get('place_untilt_deg') or 0.0)
         self._tilt_kit = None      # {手: (ik, 關節名, IK 起點, 手的外形)}：第一次用到才讀（要讀 STL）
+        # IK／手的外形的計算（tilt_yaws、clear_top_cm、tilt_extra_cm）一次只算一個：放置的手指朝向會在抓取途中另一條執行緒先算
+        # （task_manager._prefetch_place，2026-12-08），抓取重試要算新的朝向時等它算完，不同時用同一個 IK
+        self._calc_lock = threading.RLock()
         self._yaw_cache = {}       # (手, 角度, 目標四捨五入到 cm) → 到得了的朝向：同一個位置再測不用再算（.200 上一次 0.5～1 秒）
         self._extra_cache = {}     # (手, 角度, 藥瓶尺寸) → 照手的外形算的多抬幾 cm（.200 上一次 0.5～0.9 秒）
         self._open_hand = {}       # 手：張開手勢（hand.open_pos）的手外形，放開藥瓶後抬多高用
@@ -203,7 +208,8 @@ class ArmClient:
             self._joint_t = time.monotonic()
             return
         self._q_sim.update(zip(msg.name, msg.position))
-        if self._rec is not None:
+        # 只有手指（FingerStates）或只有脖子（head_tf neck_tf_publisher，2026-12-09）的那筆不記：要有手臂關節才記
+        if self._rec is not None and any(n in self._arm_joint_set for n in msg.name):
             q = self.q_now()
             if q is not None:
                 self._rec.append(q)
@@ -392,10 +398,9 @@ class ArmClient:
 
     def move(self, task, pos_cm, approach, arm, what):
         """arm = right / left / auto（auto 由 moveit_bridge 選）。回傳實際用的那隻手。
-        grasp.arm_z_offset_cm：某隻手的目標高度另外補（左手實機比右手低約 1 cm，機構，2026-11-19）。
+        位置校正（_offset：grasp.arm_offset_cm、arm_z_offset_cm）先加上再送。
         兩隻手補的不一樣時 auto 不能交給 moveit_bridge 選（它不知道要補），改成照 arm_order 一隻一隻試。"""
-        off = self.cfg.get('arm_z_offset_cm') or {}
-        if arm == 'auto' and float(off.get('left', 0.0)) != float(off.get('right', 0.0)):
+        if arm == 'auto' and not np.allclose(self._offset('left'), self._offset('right')):
             # 只試可及範圍表裡搆得到的手（都搆不到就兩隻都試，讓 moveit_bridge 說為什麼）；都失敗時每隻手的原因都要講，
             # 不然只看到最後一隻（2026-11-19：右 30 前 32 回報「左手離肩膀太遠」，右手為什麼失敗看不到）
             order = gp.arm_order('auto', pos_cm)
@@ -414,7 +419,8 @@ class ArmClient:
         self.last_goal = (np.array(pos_cm, dtype=float), arm, what)     # 網頁顯示要的位置（沒補）
         # 只看模擬（實機跟隨沒開）時自己補 0.17 × 前：可及範圍是開實機跟隨量的（moveit_bridge 有補），
         # 不補的話模擬的目標比較低、離肩膀比較遠，邊緣的點到不了（2026-11-19 右 30 前 32：離肩膀 56 > 55）
-        target = np.array(pos_cm, dtype=float) + [0.0, 0.0, float(off.get(arm, 0.0)) + self.sim_z_comp(pos_cm)]
+        target = np.array(pos_cm, dtype=float) + self._offset(arm)
+        target = target + [0.0, 0.0, self.sim_z_comp(target)]
         d = {'pos': [round(float(v), 1) for v in target], 'dir': approach,
              'fingers': self.cfg['fingers'], 'arm': arm}
         res = self._send_and_wait(
@@ -454,20 +460,36 @@ class ArmClient:
             self._tilt_kit = kit
         return self._tilt_kit[arm]
 
+    def _open_hand_pts(self, arm):
+        """張開手勢（hand.open_pos）的手外形（掌心座標，demo_poses.hand_in_palm），算一次記著。"""
+        hand = self._open_hand.get(arm)
+        if hand is None:
+            joints = self._kit(arm)[1]
+            hand = dp.hand_in_palm(self._tilt_shape, arm, joints, finger_q=tg.finger_q(arm, self.open_pos))
+            self._open_hand[arm] = hand
+        return hand
+
     def tilt_extra_cm(self, arm, size_m):
         """掌心要比「0° 掌心對準瓶子」多抬多少（cm）：照手的外形算的（tilt_grasp.extra_height_m，手腕往下、抓取中心對準
         都算在內）+ 設定檔 grasp.tilt_extra_cm（手腕往下時的實測微調，0° 不加）。size_m = 藥瓶 (直徑, 直徑, 高)。"""
         grip = self.grip_m(arm)
         if self.tilt <= 0 and grip is None:
             return 0.0
+        clear = float(self.cfg.get('tilt_clear_cm', tg.TILT_CLEAR_M * 100.0))
+        palm_gap = float(self.cfg['palm_gap_cm'])
         key = (arm, round(self.tilt, 1), tuple(round(float(v), 4) for v in size_m),
-               None if grip is None else tuple(np.round(grip, 4)))
-        geo = self._extra_cache.get(key)
-        if geo is None:
-            geo = tg.extra_height_m(self._kit(arm)[3], arm, self.tilt, size_m, grip_m=grip) * 100.0
-            if len(self._extra_cache) > 100:
-                self._extra_cache.clear()
-            self._extra_cache[key] = geo
+               None if grip is None else tuple(np.round(grip, 4)), round(clear, 2), round(palm_gap, 2),
+               None if self.open_pos is None else tuple(self.open_pos))
+        with self._calc_lock:
+            geo = self._extra_cache.get(key)
+            if geo is None:
+                # 手指伸直的相對值、跟實際張開的手勢離瓶子 tilt_clear_cm，取高的（tilt_grasp.grasp_extra_m，2026-12-08）
+                open_hand = self._open_hand_pts(arm) if self.open_pos is not None else None
+                geo = tg.grasp_extra_m(self._kit(arm)[3], open_hand, arm, self.tilt, size_m, palm_gap / 100.0,
+                                       clear / 100.0, grip) * 100.0
+                if len(self._extra_cache) > 100:
+                    self._extra_cache.clear()
+                self._extra_cache[key] = geo
         return geo + (float(self.cfg.get('tilt_extra_cm') or 0.0) if self.tilt > 0 else 0.0)
 
     def clear_top_cm(self, arm, tilt, size_m, gap_cm, place=False):
@@ -478,21 +500,27 @@ class ArmClient:
         key = ('clear', arm, round(float(tilt), 1), tuple(round(float(v), 4) for v in size_m), round(float(gap_cm), 2),
                None if grip is None else tuple(np.round(grip, 4)),
                None if self.open_pos is None else tuple(self.open_pos))
-        v = self._extra_cache.get(key)
-        if v is None:
-            hand = self._open_hand.get(arm)
-            if hand is None:
-                joints = self._kit(arm)[1]
-                hand = dp.hand_in_palm(self._tilt_shape, arm, joints, finger_q=tg.finger_q(arm, self.open_pos))
-                self._open_hand[arm] = hand
-            v = tg.standoff_top_m(hand, arm, float(tilt), size_m, float(gap_cm) / 100.0, grip) * 100.0
-            if len(self._extra_cache) > 100:
-                self._extra_cache.clear()
-            self._extra_cache[key] = v
+        with self._calc_lock:
+            v = self._extra_cache.get(key)
+            if v is None:
+                v = tg.standoff_top_m(self._open_hand_pts(arm), arm, float(tilt), size_m, float(gap_cm) / 100.0,
+                                      grip) * 100.0
+                if len(self._extra_cache) > 100:
+                    self._extra_cache.clear()
+                self._extra_cache[key] = v
         return v
 
-    def _offset_cm(self, arm):
-        return float((self.cfg.get('arm_z_offset_cm') or {}).get(arm, 0.0))
+    def _offset(self, arm):
+        """這隻手的目標要先加多少（量測座標 cm [前, 右, 高]）：− grasp.arm_offset_cm（實機停的位置比目標偏多少，
+        2026-12-08）+ arm_z_offset_cm（舊的，只補高度）。"""
+        if arm not in ('left', 'right'):            # auto：兩隻手一樣才補（不一樣時 move 會改成一隻一隻試）
+            left, right = self._offset('left'), self._offset('right')
+            return left if np.allclose(left, right) else np.zeros(3)
+        off = np.zeros(3)
+        if arm in ('left', 'right'):
+            off[2] += float((self.cfg.get('arm_z_offset_cm') or {}).get(arm, 0.0))
+            off -= np.asarray((self.cfg.get('arm_offset_cm') or {}).get(arm, (0.0, 0.0, 0.0)), dtype=float)
+        return off
 
     def tilt_yaws(self, task, arm, points_cm, route=None, tilt=None, place=False):
         """手腕往下（tilt 度，沒給 = self.tilt）時手指水平要朝哪：points_cm（量測座標 cm，這個姿態要到的每一點）都解得出 IK 的朝向，依序要試的幾個（度）。
@@ -502,21 +530,22 @@ class ArmClient:
         都到不了、或 bridge 一定會拒絕，丟 OUT_OF_RANGE。place = 用放下的抓取中心（grasp.place_grip_center_cm）。"""
         tilt = self.tilt if tilt is None else float(tilt)
         ik, _, seeds, _ = self._kit(arm)
-        sim = [np.asarray(p, float) + [0.0, 0.0, self._offset_cm(arm) + rp.real_z_comp_cm(self.ready_cfg, p[0])]
-               for p in points_cm]
+        sim = [q + [0.0, 0.0, rp.real_z_comp_cm(self.ready_cfg, q[0])]
+               for q in (np.asarray(p, float) + self._offset(arm) for p in points_cm)]
         sim_m = [gp.from_meas(p, self.frames) for p in sim]
         grip = self.grip_m(arm, place)
         key = (arm, round(tilt, 1), tuple(tuple(np.round(p).astype(int)) for p in sim),
                tuple(route) if route is not None else None, None if grip is None else tuple(np.round(grip, 4)))
         t0 = time.monotonic()
-        hit = self._yaw_cache.get(key)
-        q = self.q_now()
-        if hit is None:
-            s = ([q[arm]] if q is not None else []) + list(seeds)
-            hit = tg.choose_yaws(ik, arm, sim_m, tilt, s, route=route, pref=self.cfg.get('fingers'), grip_m=grip)
-            if len(self._yaw_cache) > 100:
-                self._yaw_cache.clear()
-            self._yaw_cache[key] = hit
+        with self._calc_lock:
+            hit = self._yaw_cache.get(key)
+            q = self.q_now()
+            if hit is None:
+                s = ([q[arm]] if q is not None else []) + list(seeds)
+                hit = tg.choose_yaws(ik, arm, sim_m, tilt, s, route=route, pref=self.cfg.get('fingers'), grip_m=grip)
+                if len(self._yaw_cache) > 100:
+                    self._yaw_cache.clear()
+                self._yaw_cache[key] = hit
         good, plain = hit
         side = '左' if arm == 'left' else '右'
         note = ''
@@ -542,12 +571,12 @@ class ArmClient:
 
     def move_pose(self, task, pos_cm, arm, yaw, what, tilt=None, place=False):
         """掌心移到 pos_cm（量測座標 cm）、手腕往下 tilt 度（沒給 = self.tilt）、手指水平朝 yaw 度：/arm_ik_target（任意姿態），
-        先用 /arm_ik_arm 指定這隻手（做完改回 auto，同 pose_demo）。高度補償、arm_z_offset_cm 跟 move 一樣。回傳用的手。
+        先用 /arm_ik_arm 指定這隻手（做完改回 auto，同 pose_demo）。高度補償、位置校正（_offset）跟 move 一樣。回傳用的手。
         place = 水平對準用放下的抓取中心（grasp.place_grip_center_cm）。"""
         from geometry_msgs.msg import PoseStamped
         tilt = self.tilt if tilt is None else float(tilt)
         self.last_goal = (np.array(pos_cm, dtype=float), arm, what)
-        target = np.array(pos_cm, dtype=float) + [0.0, 0.0, self._offset_cm(arm)]
+        target = np.array(pos_cm, dtype=float) + self._offset(arm)
         # pos_cm 的水平 = 抓取中心要對準的位置（有設定時），掌心依手指方向往回退；高度是掌心高度。
         # 高度補償照掌心的位置算（moveit_bridge 也是看掌心的「前」）
         pm = gp.to_meas(tg.palm_target(gp.from_meas(target, self.frames), arm, tilt, yaw, self.grip_m(arm, place)),
@@ -647,7 +676,7 @@ class ArmClient:
         self._rec = [q0]
         try:
             for a in ((src,) if src else rp.ARMS):
-                # 只看模擬時 move 自己會補 comp（同上面算的）；左手另外 +arm_z_offset_cm
+                # 只看模擬時 move 自己會補 comp（同上面算的）；位置校正（_offset）也會加
                 self.move(task, self.ready_pos[a], self.ready_approach, a,
                           f'錄 ready 路線（{"左" if a == "left" else "右"}手）')
             q1 = self.q_now()
@@ -941,6 +970,76 @@ class DryArmClient:
 # ======================================================================
 # 手：handpackage（/hand/cmd、/hand/status JSON）
 # ======================================================================
+class FingerStates:
+    """靈巧手實際的手指角度 → /joint_states（URDF 手指關節名、rad），讓 MoveIt 的規劃、碰撞檢查（moveit_bridge、
+    錄好的 ready 路線檢查）算到真的手形（2026-12-08 使用者要的）。
+    為什麼：MoveIt 的目前狀態吃 /joint_states，之前沒有人發手指 → 22 個手指關節一直當伸直（0）。ready 後手勢 open_pos
+    大拇指轉到掌心下方（比伸直低約 4 cm）MoveIt 看不到，放完藥瓶回 ready 的規劃讓實機大拇指掃到剛放好的藥瓶。
+    來源：LinkerHand SDK 的 /cb_<手>_hand_state（name = thumb_cmc_pitch…、position = 0～255，同 handpackage／hand.open_pos，
+    .200 上約 58 Hz），換算同 tilt_grasp.finger_q（含被動關節）。只發有收到的那隻手；沒收到（手沒開、dry_run）就不發，
+    MoveIt 維持上一次的值（沒收過 = 伸直）。有變（> 1 格）就發、最多每秒 RATE 次，沒變每秒補一次。"""
+    RATE = 10.0
+    STALE_S = 2.0
+    NAMES = frozenset(tg.HAND_PREFIX[a] + n for a in ('left', 'right')
+                      for n in tg.HAND_JOINTS + list(tg.HAND_MIMIC))
+
+    def __init__(self, node):
+        from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+        from sensor_msgs.msg import JointState
+        self.node, self._msg = node, JointState
+        group = MutuallyExclusiveCallbackGroup()      # 自己一組：任務、測試在別組等東西時不會卡住
+        self.pub = node.create_publisher(JointState, '/joint_states', 10)
+        self.latest = {}          # 手 → (收到時間, 6 軸 0～255)
+        self.sent, self.sent_t = {}, 0.0
+        for arm in ('left', 'right'):
+            node.create_subscription(JointState, f'/cb_{arm}_hand_state', self._make_cb(arm), 10, callback_group=group)
+        node.create_timer(1.0 / self.RATE, self.tick, callback_group=group)
+
+    def _make_cb(self, arm):
+        def cb(msg):
+            pos = self.parse(msg.name, msg.position)
+            if pos is not None:
+                self.latest[arm] = (time.monotonic(), pos)
+        return cb
+
+    @staticmethod
+    def parse(names, position):
+        """SDK 的手指狀態 → 6 軸 0～255（tilt_grasp.HAND_JOINTS 的順序）；有名字照名字對，沒名字照順序；不夠 6 軸回 None。"""
+        n = len(tg.HAND_JOINTS)
+        if names and all(j in names for j in tg.HAND_JOINTS):
+            idx = [list(names).index(j) for j in tg.HAND_JOINTS]
+            if max(idx) >= len(position):
+                return None
+            vals = [position[i] for i in idx]
+        elif len(position) >= n:
+            vals = list(position[:n])
+        else:
+            return None
+        return [float(np.clip(v, 0.0, 255.0)) for v in vals]
+
+    def message(self, cur):
+        """{手: 6 軸 0～255} → JointState（URDF 手指關節名、rad，含被動關節）。"""
+        msg = self._msg()
+        msg.header.stamp = self.node.get_clock().now().to_msg()
+        for a, v in cur.items():
+            for name, q in tg.finger_q(a, v).items():
+                msg.name.append(name)
+                msg.position.append(float(q))
+        return msg
+
+    def tick(self):
+        now = time.monotonic()
+        cur = {a: v for a, (t, v) in self.latest.items() if now - t < self.STALE_S}
+        if not cur:
+            return
+        changed = any(a not in self.sent or max(abs(x - y) for x, y in zip(v, self.sent[a])) > 1.0
+                      for a, v in cur.items())
+        if not changed and now - self.sent_t < 1.0:
+            return
+        self.pub.publish(self.message(cur))
+        self.sent, self.sent_t = dict(cur), now
+
+
 class HandClient:
     def __init__(self, node, cfg, cb_group):
         self.node, self.cfg = node, cfg['hand']
@@ -991,14 +1090,16 @@ class HandClient:
             task.sleep(self.cfg['open_wait_s'])
         return f'手勢沒改（{"；".join(skipped)}）' if skipped else ''
 
-    def grip(self, task, side):
-        """夾到壓力門檻才算抓到；'閉合到目標位置' = 整隻手握到底都沒碰到東西。"""
+    def grip(self, task, side, bottle=''):
+        """夾到壓力門檻才算抓到；'閉合到目標位置' = 整隻手握到底都沒碰到東西。
+        bottle = 藥瓶類別：hand.grip_relax 有這瓶就叫 handpackage 到門檻後往回鬆那麼多（軟的瓶子，2026-12-08）。"""
         self._check(side)
         t0 = time.monotonic()
         self._cmd({'cmd': 'grip', 'action': 'start', 'hand': side,
                    'mode': self.cfg['grip_mode'], 'threshold': self.cfg['grip_threshold'],
                    'target': list(self.cfg.get('grip_target', [0] * 6)),
-                   'timeout': self.cfg['grip_timeout_s']})
+                   'timeout': self.cfg['grip_timeout_s'],
+                   'relax': int((self.cfg.get('grip_relax') or {}).get(bottle, 0))})
 
         def grip_state():
             if self._status is None or self._status[0] <= t0:
@@ -1011,6 +1112,7 @@ class HandClient:
                             self.cfg['grip_timeout_s'] + 2.0, GRASP_FAILED, '夾持沒有結束')
         reason = g.get('reason', '')
         self._base[side] = (g.get('base') or {}).get(side)
+        self.last_grip_reason = reason          # 任務紀錄（task_log）用
         if f'{side}: 壓力到門檻' not in reason:
             raise TaskError(GRASP_FAILED, f'沒夾到：{reason}')
         return reason
@@ -1025,6 +1127,7 @@ class HandClient:
             self._cmd({'cmd': 'touch', 'on': False})
         base = self._base.get(side) or [0] * len(mass)   # 扣掉夾持開始時的讀數（實機右手中指沒碰東西就 50 以上）
         total = sum(m - b for m, b in zip(mass, base))
+        self.last_hold = {'mass': list(mass), 'base': list(base), 'total': total}   # 任務紀錄（task_log）用
         if total < self.cfg['hold_min_mass']:
             raise TaskError(GRASP_FAILED, f'抬起後沒夾住（壓力總和 {total} < {self.cfg["hold_min_mass"]}，'
                                           f'讀數 {list(mass)}、零點 {list(base)}）')
@@ -1044,14 +1147,20 @@ class DryHandClient:
     def pose(self, task, sides, which):
         return ''
 
-    def grip(self, task, side):
+    last_grip_reason = ''
+    last_hold = None
+
+    def grip(self, task, side, bottle=''):
         task.sleep(self.cfg['step_s'])
         if self.cfg['fail'] == 'grip':
+            self.last_grip_reason = '（dry_run）閉合到目標位置'
             raise TaskError(GRASP_FAILED, '（dry_run）沒夾到：閉合到目標位置')
-        return f'（dry_run）{side}: 壓力到門檻'
+        self.last_grip_reason = f'（dry_run）{side}: 壓力到門檻'
+        return self.last_grip_reason
 
     def holding(self, task, side):
         task.sleep(self.cfg['step_s'])
+        self.last_hold = {'mass': [], 'base': [], 'total': 0 if self.cfg['fail'] == 'hold' else 500}
         if self.cfg['fail'] == 'hold':
             raise TaskError(GRASP_FAILED, '（dry_run）抬起後沒夾住')
         return 500

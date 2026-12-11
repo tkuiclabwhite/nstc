@@ -1,0 +1,20 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>wrist_cameras</name>
+  <version>0.0.0</version>
+  <description>兩腕 RealSense D435i 的 launch 與網頁看深度用的上色節點</description>
+  <maintainer email="iclab@example.com">iclab</maintainer>
+  <license>TODO</license>
+
+  <exec_depend>realsense2_camera</exec_depend>
+  <depend>rclpy</depend>
+  <depend>sensor_msgs</depend>
+  <exec_depend>python3-numpy</exec_depend>
+  <exec_depend>python3-opencv</exec_depend>
+  <exec_depend>python3-yaml</exec_depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>

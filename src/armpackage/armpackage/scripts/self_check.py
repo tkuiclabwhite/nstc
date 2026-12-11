@@ -138,7 +138,9 @@ def _web_built_from(html, tpl, urdf):
     if any(json.dumps(v, separators=(",", ":"), ensure_ascii=False) not in html for v in (links, joints)):
         return False
     pos = 0
-    for part in re.split(r"__(?:URDF_LINKS|URDF_JOINTS|MESH_DATA)__", tpl):     # 樣板的程式碼要依序原封不動出現
+    # 樣板的程式碼要依序原封不動出現。佔位符要跟 build_viewer.py main() 換掉的一樣
+    # （2026-12-10 補 NECK_MOTORS：12-09 換新 URDF 時 build_viewer 加了它、這裡沒加 → 網頁明明是新的卻一直報「改了沒重建」，實機跟隨開不了）
+    for part in re.split(r"__(?:URDF_LINKS|URDF_JOINTS|MESH_DATA|NECK_MOTORS)__", tpl):
         i = html.find(part, pos)
         if i < 0:
             return False

@@ -12,6 +12,11 @@
 - x、y、z、roll、pitch、yaw 是「基準刻度時」的外參，執行中可以改（bottle_tuner、ros2 param set），改了模型立刻重算。
   調外參要先把頭轉回基準刻度，否則調出來的值不對。
 
+- 脖子三軸角度（URDF 關節名 neckYawJoint／neckPitchJoint／headRollJoint、rad）也發到 /joint_states（2026-12-09 起，
+  armpackage 的 URDF 有頭了）：robot_state_publisher 才發得出頭的 TF、MoveIt 才知道頭在哪。最多 joint_states_hz（10）Hz，0 = 不發。
+  三顆都有刻度就發（超出允許範圍也照發，那是真的角度）。沒開這個節點時 MoveIt 當脖子 0（頭正、朝前）。
+  URDF 裡的 ZED 座標改名成 urdf_zed_*，不會跟這裡發的 zed_camera_link 那棵樹撞名。
+
 需要 ZED 不發 odom -> zed_camera_link（nstc.launch.py 的 ZED 已設 publish_tf: false），否則 zed_camera_link 會有兩個 parent。
 """
 import json
@@ -36,7 +41,7 @@ from head_tf.neck_tf_core import NeckTfCore, matrix_to_quaternion, parse_joint_s
 FRAME_PARAMS = ('base_frame', 'camera_frame')
 EXTRINSIC_PARAMS = ('x', 'y', 'z', 'roll', 'pitch', 'yaw')
 OPTIONS = {'config_file': '', 'joint_topic': '/joint_states', 'status_topic': '/head_tf/status',
-           'stale_s': 0.5, 'still_ticks': 3.0, 'still_s': 0.3, 'status_hz': 5.0}
+           'stale_s': 0.5, 'still_ticks': 3.0, 'still_s': 0.3, 'status_hz': 5.0, 'joint_states_hz': 10.0}
 
 
 def check_value(name, value):
@@ -78,6 +83,9 @@ class NeckTfPublisher(Node):
         self._broadcaster = TransformBroadcaster(self)
         self._status_pub = self.create_publisher(String, opts['status_topic'], 10)
         self.create_subscription(JointState, opts['joint_topic'], self._on_joint, 50)
+        self._js_period = 1.0 / opts['joint_states_hz'] if opts['joint_states_hz'] > 0 else None
+        self._js_pub = self.create_publisher(JointState, opts['joint_topic'], 10) if self._js_period else None
+        self._js_last = 0.0
         self.create_timer(1.0 / float(opts['status_hz']), self._on_timer)
         self.add_on_set_parameters_callback(self._on_set_parameters)
 
@@ -103,13 +111,25 @@ class NeckTfPublisher(Node):
         ticks, missing = parse_joint_state(msg.name, msg.position, self.core.model.motor_ids)
         if ticks is None:
             return
-        ok, pose = self.core.update(ticks, missing, time.monotonic())
+        now = time.monotonic()
+        if self._js_pub is not None and not missing and now - self._js_last >= self._js_period:
+            self._js_last = now
+            self._send_joint_states(ticks, msg.header.stamp)
+        ok, pose = self.core.update(ticks, missing, now)
         if ok:
             stamp = msg.header.stamp
             if stamp.sec == 0 and stamp.nanosec == 0:
                 stamp = self.get_clock().now().to_msg()
             self._send(pose, stamp)
         self._report_change()
+
+    def _send_joint_states(self, ticks, stamp):
+        angles = self.core.model.joint_angles(ticks)
+        js = JointState()
+        js.header.stamp = stamp if (stamp.sec or stamp.nanosec) else self.get_clock().now().to_msg()
+        js.name = list(angles)
+        js.position = [float(v) for v in angles.values()]
+        self._js_pub.publish(js)
 
     def _send(self, pose, stamp):
         R, t = pose

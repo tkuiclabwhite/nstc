@@ -11,7 +11,7 @@
     /manip/pose        std_msgs/String（JSON），2 Hz：左右手掌心（模擬、實機）、要抓的藥瓶、最後的掌心目標，
                        各有 base_link（m）與桌面座標（cm）
     /manip/target      std_msgs/String（JSON）：要抓的藥瓶（RobotViewer 畫綠色）
-    /manip/speed       std_msgs/Float64：手臂速度（Dynamixel 單位，1～50），之後的任務、測試都用這個；
+    /manip/speed       std_msgs/Float64：手臂速度（Dynamixel 單位，1～80），之後的任務、測試都用這個；
                        馬上轉送 /arm_speed_cmd。/manip/status 的 speed 是現在的值
 
 流程階段（S3-05 feedback.stage）：0 辨識、1 規劃、2 接近、3 抓取、4 驗證、5 放置、6 退回。
@@ -44,15 +44,15 @@ from std_msgs.msg import Bool, Float64, String
 
 from sp3_task_manager.adapters import LATCHED_QOS
 from sp3_task_manager import adapters, dry_run as dry_mod, goal as goal_mod, grasp_plan, try_cmd
-from sp3_task_manager import tilt_grasp
+from sp3_task_manager import task_log, tilt_grasp
 from sp3_task_manager.tilt_grasp import MAX_TILT
 from sp3_task_manager.arm_shape import ArmShape, real_ticks_converter
-from sp3_task_manager.errors import (ESTOP, GRASP_FAILED, OK, OUT_OF_RANGE, TIMEOUT,
+from sp3_task_manager.errors import (BOTTLE_NOT_FOUND, ESTOP, GRASP_FAILED, OK, OUT_OF_RANGE, TIMEOUT,
                                      TaskError, code_text)
 
 SWITCH_ARM = (GRASP_FAILED, OUT_OF_RANGE)    # 這隻手到不了或規劃失敗：換另一隻手試
 
-SPEED_MAX = 50.0   # 實機最多 50（Dynamixel 單位）
+SPEED_MAX = 80.0   # 實機最多 80（Dynamixel 單位；2026-12-08 50 → 80，real_arm_bridge MAX_SPEED）
 STAGES = ['辨識', '規劃', '接近', '抓取', '驗證', '放置', '退回']
 
 
@@ -96,8 +96,14 @@ class TaskManager(Node):
         self._arm_used = None
         self._holding = None         # 上一個任務沒給放置點、藥瓶還在哪隻手上（ready／站姿不改那隻手的手勢）
         self._others = []            # 這次任務的其他藥瓶（場景用）
+        self._last_lift = None       # 最近一次抓取的抬起點（arm, 點, 是否手腕往下, 手指朝向, approach），_clear_view 用
         self._test_cancel = False   # 網頁測試區按了取消
         self._grasp_tilt = None      # 這次抓取用的手腕往下：(角度, 多抬幾 cm)；放置要用一樣的（藥瓶在手上的相對位置）
+        self._prefetch = None        # 抓取途中先算放置朝向的執行緒（_prefetch_place）
+        # 任務紀錄（OKR Q2-8）：每個任務結束寫一筆到 log.dir 的 tasks_YYYYMMDD.csv／.jsonl（task_log.py）
+        log_cfg = self.cfg.get('log') or {}
+        self._log_dir = log_cfg.get('dir', '~/sp3_task_logs') if log_cfg.get('enabled', True) else None
+        self._rec = None
 
         # 執行中的任務要一邊等其他 topic，所以訂閱放另一個 callback group、用多執行緒 executor
         sub_group = MutuallyExclusiveCallbackGroup()
@@ -107,6 +113,8 @@ class TaskManager(Node):
         self.vision = client('vision', adapters.VisionClient, adapters.DryVisionClient)
         self.arm = client('arm', adapters.ArmClient, adapters.DryArmClient)
         self.hand = client('hand', adapters.HandClient, adapters.DryHandClient)
+        # 靈巧手實際的手指角度發給 MoveIt（/joint_states），規劃、碰撞檢查算到真的手形（2026-12-08，見 adapters.FingerStates）
+        self.fingers = adapters.FingerStates(self) if self.cfg['hand'].get('publish_finger_states', True) else None
 
         self.create_subscription(Bool, '/estop', self._estop_cb, 10, callback_group=sub_group)
         self.pub_status = self.create_publisher(String, '/manip/status', 10)
@@ -214,6 +222,7 @@ class TaskManager(Node):
         fb = ExecuteTaskPlan.Feedback()
         fb.status = f'{stage} {STAGES[stage]}｜retry={retry}｜{detail}'
         fb.progress = float(stage) / len(STAGES)
+        task_log.mark_stage(self._rec, stage, retry)
         self._gh.publish_feedback(fb)
         self.feedback_text = fb.status
         self._publish_status()
@@ -224,21 +233,31 @@ class TaskManager(Node):
         self._gh = gh
         self._deadline = float('inf')
         self._arm_used = None
+        self._last_lift = None
         self.task_id = ''
         self.state, self.stage, self.last_error = 'BUSY', -1, ''
         self.feedback_text = ''
         self._target, self._target_until = None, float('inf')
+        self._rec = task_log.new_record(dry_run=[m for m in dry_mod.MODULES if m in self.dry_run],
+                                        speed=self.arm.speed, tilt_deg=self.arm.tilt)
         result = ExecuteTaskPlan.Result()
+        outcome = 'failed'
         try:
+            # goal 格式錯也要記得是哪個任務：先記主控送來的原始 task_id
+            raw = dict(zip(gh.request.subtask.parameter_keys, gh.request.subtask.parameter_values))
+            self._rec['task_id'] = str(raw.get('task_id', ''))
             g = goal_mod.parse(gh.request.subtask.parameter_keys,
                                gh.request.subtask.parameter_values, self.cfg)
             self.task_id = g.task_id
+            self._rec.update(task_id=g.task_id, bottle_class=g.bottle_class, arm_request=g.arm,
+                             place_target=g.place_target, timeout_s=g.timeout_s)
             self._deadline = t0 + g.timeout_s
             note = self._run(g)
             gh.succeed()
             result.success, result.error_code = True, OK
             result.message = f'OK task_id={g.task_id} duration_s={time.monotonic() - t0:.1f}｜{note}'
             self.state = 'IDLE'
+            outcome = 'success'
         except Canceled:
             self.hand.stop()
             self.arm.drop_held()
@@ -246,6 +265,7 @@ class TaskManager(Node):
             result.success, result.error_code = False, OK
             result.message = f'已取消 task_id={self.task_id} duration_s={time.monotonic() - t0:.1f}'
             self.state = 'IDLE'
+            outcome = 'canceled'
         except TaskError as e:
             self.hand.stop()
             self.arm.drop_held()
@@ -264,6 +284,7 @@ class TaskManager(Node):
             self.state = 'ERROR'
         finally:
             self.get_logger().info(f'[{self.task_id}] 結果：{result.message}')
+            self._write_log(outcome, result)
             self.last_message = result.message
             self._target_until = time.monotonic() + 10.0
             self._gh = None
@@ -271,6 +292,37 @@ class TaskManager(Node):
                 self._busy = False
             self._publish_status()
         return result
+
+    def _write_log(self, outcome, result):
+        """任務紀錄寫一筆（task_log）。寫不了只記警告，不影響任務結果。"""
+        rec, self._rec = self._rec, None
+        if rec is None or self._log_dir is None:
+            return
+        try:
+            rec['task_id'] = rec['task_id'] or self.task_id
+            rec['arm_used'] = self._arm_used
+            code = code_text(result.error_code) if outcome == 'failed' else ''
+            task_log.finish(rec, outcome, code, result.message, self.stage,
+                            STAGES[self.stage] if self.stage >= 0 else '')
+            path = task_log.write(rec, self._log_dir)
+            self.get_logger().info(f'[{rec["task_id"]}] 紀錄寫到 {path}')
+        except Exception as e:      # noqa: BLE001  紀錄失敗不能讓任務失敗
+            self.get_logger().warning(f'任務紀錄寫不了：{e!r}')
+
+    def _palm_now(self, arm):
+        """現在的掌心（量測座標 cm）：{'sim': [...], 'real': [...]}，算不出來的不放（任務紀錄用）。"""
+        if self._shape is None:
+            return {}
+        t_real, ticks = self._q_real
+        q_real = self._ticks_to_q(ticks) if self._ticks_to_q and ticks and time.monotonic() - t_real < 1.0 else {}
+        out = {}
+        for k, q in (('sim', self._q_sim), ('real', q_real)):
+            try:
+                if q:
+                    out[k] = grasp_plan.to_meas(self._shape.palm(q, arm), self.cfg['frames']).tolist()
+            except Exception:       # noqa: BLE001  關節不齊（例如還沒收到）就不記
+                pass
+        return out
 
     def _speed_cb(self, msg):
         v = float(msg.data)
@@ -508,37 +560,26 @@ class TaskManager(Node):
                 poses, size = self._pick(g, retry)
                 break
             except TaskError as e:
-                if e.code != GRASP_FAILED or retry == max_retry:
+                if e.code != GRASP_FAILED:
+                    raise
+                # 最後一次也要張開（2026-12-08 第 5 組：重試用完手就握著停在桌上，使用者發現）。手臂留在原地，下一個任務會先回 ready
+                self._back_off()
+                if retry == max_retry:
                     raise
                 self.get_logger().warning(f'[{g.task_id}] 抓取失敗，重試：{e}')
-                self._back_off()
 
         retreat_note = ''
         if g.place_target:
-            tgt = self.cfg['place_targets'][g.place_target]
-            approach = tgt.get('approach', 'top')
-            above, place = grasp_plan.place_poses(tgt, gc, size, approach)
-            tilted = self._grasp_tilt is not None and approach == 'top'
+            self._join_prefetch()        # 抓取途中先算的放置朝向（_prefetch_place）：等它算完，下面直接用快取
+            tgt, approach, above, place, retreat, tilted, p_tilt = self._place_points(
+                poses.arm, self._grasp_tilt, size, g.place_target)
             note = ''
-            p_tilt = 0.0
-            if tilted:
-                # 抓的時候手腕往下：藥瓶在手上的相對位置一樣（掌心在瓶頂上方多抬 extra）。放下時手腕回正一點（放下回正，
-                # 2026-12-02 實機：用抓的角度放，瓶子斜斜的），藥瓶當成從抓取中心直直掛著，角度改了掌心高度跟著改（tilt_grasp.untilt_dz_cm）；
-                # 手指水平朝向可以不一樣（藥瓶對垂直軸對稱），照放置點重新挑。水平用放下的抓取中心對準放置點（place=True）
-                g_tilt, g_extra = self._grasp_tilt
-                p_tilt = tilt_grasp.place_tilt(g_tilt, self.arm.place_untilt)
-                dz = g_extra + tilt_grasp.untilt_dz_cm(poses.arm, g_tilt, p_tilt, self.arm.grip_m(poses.arm, place=True))
-                above, place = above + [0.0, 0.0, dz], place + [0.0, 0.0, dz]
-            # 放開後抬到手（照外形、手指伸直）離瓶頂 place_retreat_cm 再走（2026-12-02 實機：回 ready 掃到剛放好的藥瓶）：
-            # 手腕往下時指尖在掌心下方 6～7 cm，只抬 lift_cm（5）手指還在瓶子兩側。藥瓶放開後掉到放置面上
             bottom = np.asarray(tgt['pos_cm'], float)
             h_cm = float(size[2]) * 100.0
-            retreat = np.array(above, dtype=float)
-            if approach == 'top':
-                z = bottom[2] + h_cm + self.arm.clear_top_cm(poses.arm, p_tilt, size,
-                                                              gc.get('place_retreat_cm', 3.0), place=True)
-                retreat[2] = max(retreat[2], z)
             if tilted:
+                g_tilt = self._grasp_tilt[0]
+                if self._rec is not None:
+                    self._rec['place_tilt_deg'] = p_tilt
                 yaws, retreat = self._place_yaws(poses.arm, place, above, retreat, p_tilt)
                 if p_tilt != g_tilt:
                     note = f'（手腕往下 {g_tilt:g}° → {p_tilt:g}° 放下）'
@@ -588,6 +629,58 @@ class TaskManager(Node):
         held = '' if g.place_target else '（沒有放置點，藥瓶還在手上）'
         return f'{poses.arm} 手 {g.bottle_class} → {g.place_target or "—"}{held}{retreat_note}'
 
+    def _place_points(self, arm, grasp_tilt, size, target):
+        """放置的幾個點（量測座標 cm）→ (tgt, approach, 上方, 放下, 放開後抬起, tilted, 放下的手腕角度)。
+        grasp_tilt = 抓的時候 (手腕往下, 多抬 cm)，None = 不是從上方姿態模式抓的。放置前、抓取途中先算（_prefetch_place）都用這個。"""
+        gc = self.cfg['grasp']
+        tgt = self.cfg['place_targets'][target]
+        approach = tgt.get('approach', 'top')
+        above, place = grasp_plan.place_poses(tgt, gc, size, approach)
+        tilted = grasp_tilt is not None and approach == 'top'
+        p_tilt = 0.0
+        if tilted:
+            # 抓的時候手腕往下：藥瓶在手上的相對位置一樣（掌心在瓶頂上方多抬 extra）。放下時手腕回正一點（放下回正，
+            # 2026-12-02 實機：用抓的角度放，瓶子斜斜的），藥瓶當成從抓取中心直直掛著，角度改了掌心高度跟著改（tilt_grasp.untilt_dz_cm）；
+            # 手指水平朝向可以不一樣（藥瓶對垂直軸對稱），照放置點重新挑。水平用放下的抓取中心對準放置點（place=True）
+            g_tilt, g_extra = grasp_tilt
+            p_tilt = tilt_grasp.place_tilt(g_tilt, self.arm.place_untilt)
+            dz = g_extra + tilt_grasp.untilt_dz_cm(arm, g_tilt, p_tilt, self.arm.grip_m(arm, place=True))
+            above, place = above + [0.0, 0.0, dz], place + [0.0, 0.0, dz]
+        # 放開後抬到手（照外形、張開手勢）離瓶頂 place_retreat_cm 再走（2026-12-02 實機：回 ready 掃到剛放好的藥瓶）：
+        # 手腕往下時指尖在掌心下方 6～7 cm，只抬 lift_cm（5）手指還在瓶子兩側。藥瓶放開後掉到放置面上
+        bottom = np.asarray(tgt['pos_cm'], float)
+        retreat = np.array(above, dtype=float)
+        if approach == 'top':
+            z = bottom[2] + float(size[2]) * 100.0 + self.arm.clear_top_cm(arm, p_tilt, size,
+                                                                          gc.get('place_retreat_cm', 3.0), place=True)
+            retreat[2] = max(retreat[2], z)
+        return tgt, approach, above, place, retreat, tilted, p_tilt
+
+    def _prefetch_place(self, g, arm, grasp_tilt, size):
+        """抓取途中（移到預抓位置、夾、抬起的時候）另一條執行緒先算放置的手指朝向（2026-12-08 使用者要的「邊動邊算」）。
+        結果存在 ArmClient 的快取，放置時直接拿到：原本抬起確認夾住後才算，手停著等 1.5～3 秒（.200 忙的時候更久）。
+        算不出來（到不了）不管，放置時會再算一次、照常報錯。ArmClient 的計算有鎖：抓取重試要算新的朝向時會先等它算完。"""
+        if not g.place_target or grasp_tilt is None:
+            return
+
+        def work():
+            try:
+                _, _, above, place, retreat, tilted, p_tilt = self._place_points(arm, grasp_tilt, size, g.place_target)
+                if tilted:
+                    self._place_yaws(arm, place, above, retreat, p_tilt)
+            except TaskError:
+                pass                 # 到不了：放置時再算一次、照常報錯
+            except Exception as e:   # noqa: BLE001 先算只是省時間，出錯不影響任務
+                self.get_logger().warning(f'先算放置的手指朝向出錯（放置時再算）：{e!r}')
+        self._join_prefetch()
+        self._prefetch = threading.Thread(target=work, name='place_prefetch', daemon=True)
+        self._prefetch.start()
+
+    def _join_prefetch(self):
+        t, self._prefetch = self._prefetch, None
+        if t is not None:
+            t.join()
+
     def _place_yaws(self, arm, place, above, retreat, tilt):
         """放置時手指要朝哪（ArmClient.tilt_yaws）：上方 → 放下 → 放開後抬起 都要做得到。回傳 (朝向, 抬起的位置)。
         2026-12-03 實機 b1：原本只檢查上方、放下，挑到手指朝前；放開後要抬到手離瓶頂 place_retreat_cm（比上方高 3.4 cm），
@@ -604,10 +697,43 @@ class TaskManager(Node):
         return (self.arm.tilt_yaws(self, arm, [place, above], route=[1, 0, 1], tilt=tilt, place=True),
                 np.array(above, dtype=float))
 
+    def _locate(self, g, retry):
+        """找藥瓶。重試時（抓空之後手臂還在藥瓶旁邊）原地看不到 → 抬離藥瓶、回 ready 讓開相機再看一次，還看不到才 MAN-E-003。
+        2026-12-08 使用者決定：第 5 組 5-3 抓空重試 5 次只成功 1 次，其餘都是重新辨識 5 秒內看不到藥瓶。"""
+        try:
+            return self.vision.locate(self, g.bottle_class)
+        except TaskError as e:
+            if retry == 0 or e.code != BOTTLE_NOT_FOUND:
+                raise
+            self.get_logger().warning(f'[{g.task_id}] 重試時看不到 {g.bottle_class}（{e}），手臂先回 ready 再看一次')
+        self._feedback(0, retry, f'看不到 {g.bottle_class}，手臂先回 ready 再看一次')
+        self._clear_view()
+        return self.vision.locate(self, g.bottle_class)
+
+    def _clear_view(self):
+        """手臂讓開相機：先抬到這次抓取的抬起點（藥瓶正上方，姿勢跟抓的時候一樣、不會轉手腕掃到東西），再回 ready。
+        抬不起來（規劃失敗）只記警告，照樣回 ready（ready 走之前也有碰撞檢查）。"""
+        lift, self._last_lift = self._last_lift, None
+        if lift is not None:
+            arm, pt, tilted, yaw, approach = lift
+            try:
+                if tilted:
+                    self.arm.move_tilted(self, pt, arm, [yaw], '抬離藥瓶')
+                else:
+                    self.arm.move(self, pt, approach, arm, '抬離藥瓶')
+            except TaskError as e:
+                if e.code == ESTOP:
+                    raise
+                self.get_logger().warning(f'抬離藥瓶失敗，直接回 ready：{e}')
+        self.arm.set_obstacles(self, grasp_plan.scene(self.cfg, self._others or []))
+        self.get_logger().info(f'回到預備姿勢（讓開相機）：{self.arm.ready(self)}')
+
     def _pick(self, g, retry):
         self._feedback(0, retry, f'找 {g.bottle_class}')
-        xyz, size, others = self.vision.locate(self, g.bottle_class)
+        xyz, size, others = self._locate(g, retry)
         center = grasp_plan.to_meas(xyz, self.cfg['frames'])
+        if self._rec is not None:
+            self._rec.update(bottle_cm=center, bottle_size_m=list(size))
         self._target = {'class': g.bottle_class,
                         'objects': [grasp_plan.bottle_obstacle(g.bottle_class, xyz, size, 0.0, oid='sp3_target')]}
         self._publish_status()
@@ -664,6 +790,7 @@ class TaskManager(Node):
                 if pose:
                     p = plans[choice]
                     yaws = self.arm.tilt_yaws(self, choice, [p.grasp, p.pregrasp, p.lift], route=[1, 0, 2])   # 預抓 → 抓取 → 抬起
+                    self._prefetch_place(g, choice, (tilt, extras[choice]), size)     # 放置的朝向邊動邊算
                     yaw = self.arm.move_tilted(self, p.pregrasp, choice, yaws, '移到預抓位置')
                     arm = choice
                 else:
@@ -689,7 +816,19 @@ class TaskManager(Node):
             self.arm.move_tilted(self, poses.grasp, arm, [yaw], '移到抓取位置')
         else:
             self.arm.move(self, poses.grasp, poses.approach, arm, '移到抓取位置')
-        self.hand.grip(self, arm)
+        # 抓空重試看不到藥瓶時，從這裡抬離藥瓶再回 ready（_clear_view）
+        self._last_lift = (arm, poses.lift, bool(pose), yaw, poses.approach)
+        if self._rec is not None:
+            palm = self._palm_now(arm)
+            self._rec.update(grasp_target_cm=poses.grasp, grasp_palm_sim_cm=palm.get('sim'),
+                             grasp_palm_real_cm=palm.get('real'), grip_reason=None, hold_mass=None,
+                             hold_base=None, hold_total=None)
+        self.hand.last_grip_reason, self.hand.last_hold = '', None   # 上一次的不要記到這一次
+        try:
+            self.hand.grip(self, arm, g.bottle_class)
+        finally:
+            if self._rec is not None:
+                self._rec['grip_reason'] = getattr(self.hand, 'last_grip_reason', None)
         self.arm.attach(self, arm, grasp_plan.held_obstacle(xyz, size))   # 之後的移動會算手上的藥瓶
 
         self._feedback(4, retry, f'抬起 {self.cfg["grasp"]["lift_cm"]:g} cm 確認夾住')
@@ -700,7 +839,12 @@ class TaskManager(Node):
             self._grasp_tilt = (tilt, extras[arm])
         else:
             self.arm.move(self, poses.lift, poses.approach, arm, '抬起')
-        self.hand.holding(self, arm)
+        try:
+            self.hand.holding(self, arm)
+        finally:
+            hold = getattr(self.hand, 'last_hold', None)
+            if self._rec is not None and hold:
+                self._rec.update(hold_mass=hold.get('mass'), hold_base=hold.get('base'), hold_total=hold.get('total'))
         return poses, size
 
     def _hands_to(self, arm, which):

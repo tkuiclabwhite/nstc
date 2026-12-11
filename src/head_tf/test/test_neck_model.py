@@ -14,7 +14,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PKG = os.path.dirname(HERE)
 CONFIG = os.path.join(PKG, 'config', 'neck_head.yaml')
 EXTRINSICS = os.path.join(os.path.dirname(PKG), 'bottle_localization', 'config', 'camera_extrinsics.yaml')
-URDF = os.path.expanduser('~/nstc_ws/seven_axis_arm_head_urdf/urdf/seven_axis_arm_head_urdf.urdf')
+# 2026-12-09 起新 URDF（頭＋雙手腕 D435）併進 armpackage，ZED 座標改名加 urdf_ 前綴（相機 TF 仍由 neck_tf_publisher 發）
+URDF = os.path.join(os.path.dirname(PKG), 'armpackage', 'seven_axis_arm_urdf', 'urdf', 'seven_axis_arm_urdf.urdf')
 DEG_PER_TICK = 360.0 / 4096
 
 
@@ -45,7 +46,7 @@ def camera_rpy_deg(model, ticks):
     return [math.degrees(v) for v in matrix_rpy(R)]
 
 
-@pytest.mark.skipif(not os.path.exists(URDF), reason='桌機沒有 seven_axis_arm_head_urdf')
+@pytest.mark.skipif(not os.path.exists(URDF), reason='找不到 armpackage 的 URDF')
 def test_chain_matches_urdf(config):
     chain = nm.chain_from_urdf(URDF)
     assert [j['name'] for j in chain] == [j['name'] for j in config['chain']]
@@ -54,7 +55,7 @@ def test_chain_matches_urdf(config):
         assert np.allclose(a['xyz'], b['xyz'], atol=1e-9) and np.allclose(a['rpy'], b['rpy'], atol=1e-9)
         if a['type'] != 'fixed':
             assert np.allclose(a['axis'], b['axis']) and np.allclose(a['limit'], b['limit'])
-    center = nm.child_offset_from_urdf(URDF, 'head_Link', 'zed_camera_center')
+    center = nm.child_offset_from_urdf(URDF, 'head_Link', 'urdf_zed_camera_center')
     assert np.allclose(center, config['camera_center_in_head'], atol=1e-9)
 
 

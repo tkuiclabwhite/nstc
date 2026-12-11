@@ -310,6 +310,15 @@
 					</td>
 				</tr>
 				<tr>
+					<td class="label">到門檻後鬆:</td>
+					<td align="left">
+						<input type="text" id="hc-grip-relax" class="TxtS" value="0"
+						       title="壓力到門檻停下後，往張開方向退幾刻度（0~60，0 = 不鬆）。
+手指收得快、壓感有延遲，停下時已經多壓了幾刻度；軟的瓶子（b2）用這個退回來（2026-12-08）">
+						<span style="font-size:12px; color:#bbb;">count（0 = 不鬆）</span>
+					</td>
+				</tr>
+				<tr>
 					<td class="label">釋放邊界:</td>
 					<td align="left">
 						<input type="text" id="hc-grip-release" class="TxtS" value="80"
@@ -636,7 +645,8 @@
                 target: target,
                 step: clampNum(el('hc-grip-step').value, 3, 60, 4),
                 timeout: clampNum(el('hc-grip-timeout').value, 1, 120, 10),
-                release_margin: clampNum(el('hc-grip-release').value, 0, 10200, 80)
+                release_margin: clampNum(el('hc-grip-release').value, 0, 10200, 80),
+                relax: clampNum(el('hc-grip-relax').value, 0, 60, 0)
             };
         }
         function startGrip() { sendCmd(gripPayload('start')); }

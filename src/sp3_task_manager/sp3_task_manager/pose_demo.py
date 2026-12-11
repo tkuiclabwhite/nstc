@@ -839,7 +839,7 @@ def main():
     ap.add_argument('--spin-tilt', type=float, default=30.0, help='spin：原地傾斜幾度（0 = 不做原地傾斜）')
     ap.add_argument('--yaw', type=float, default=60.0, help='spin：原地轉手掌最多轉幾度（實際看手指轉得到的範圍）')
     ap.add_argument('--hold', type=float, default=1.0, help='每一步到了、停穩之後停幾秒')
-    ap.add_argument('--speed', type=float, default=50.0, help='/arm_speed_cmd（Dynamixel 單位，實機最多 50）')
+    ap.add_argument('--speed', type=float, default=50.0, help='/arm_speed_cmd（Dynamixel 單位，實機最多 80）')
     ap.add_argument('--timeout', type=float, default=30.0, help='每個指令最多等幾秒')
     ap.add_argument('--end', choices=['stand', 'ready', 'stay'], default='stand',
                     help='做完：回站姿（預設，手舉太久馬達會過熱）/ 停在 ready / 停在最後一步')

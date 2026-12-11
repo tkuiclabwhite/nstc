@@ -8,5 +8,6 @@
 | motor_control | Dynamixel XM540 手臂、頭部馬達（U2D2） | 子一、喜特的手臂驅動 |
 | linkerhand-ros2-sdk | Linker Hand O6（CAN） | 喜特的手部控制板 |
 | zed-ros2-wrapper | ZED X Mini | 總計畫提供的 RGB-D |
+| wrist_cameras | 兩腕 RealSense D435i（USB，apt 版 realsense2_camera 的 launch＋設定） | 之後的手腕相機 |
 
 colcon 會往下找套件，放在這層資料夾不影響建置。

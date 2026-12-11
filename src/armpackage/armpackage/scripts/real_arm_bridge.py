@@ -23,7 +23,7 @@ driver 也發 /joint_states（name = 馬達 ID、單位刻度），這支拿來�
 - 只送 arm_config 裡 calibrated 的手（2026-10-28 起雙手：右手 8~14、左手 1~7）
 - 實機姿勢超出 MoveIt 的關節範圍（joint_limits.yaml、URDF）或實機限制就不開；MoveIt 正在動也不開
 - 每次送之前做跟網頁一樣的實機限制檢查（刻度 0~4095、離站姿 180°），不過就停
-- 一定帶速度（driver 收到 0 會變全速）：網頁的速度，最多 MAX_SPEED
+- 一定帶速度（driver 收到 0 會變全速）：網頁的速度（最多 MAX_SPEED）× MOTOR_MARGIN，最多 MOTOR_MAX
 - MoveIt 停住後實機沒有往目標走（扭力沒開、卡住、被別的程式移動）就停
 停 = 不再送新的指令，馬達會停在最後送出的目標
 
@@ -59,15 +59,31 @@ from moveit_bridge import check
 from self_check import config_checks, last_check
 
 RATE = 50.0           # 送 /joint_commands 的頻率（Hz），跟 driver 的控制迴圈一樣
-MAX_SPEED = 50        # 速度上限（Dynamixel 單位，1 = 0.229 rpm；50 ≈ 11 rpm）。網頁速度比這個大就用這個
+MAX_SPEED = 80        # 速度上限（Dynamixel 單位，1 = 0.229 rpm；80 ≈ 18 rpm ≈ 1.9 rad/s）。網頁速度比這個大就用這個。
+                     # 2026-12-08 50 → 80（子三使用者：拍成果影片要快；moveit_bridge MAX_SPEED_CMD 同步改 80）
+# 送給馬達的 Profile Velocity = 網頁速度 × MOTOR_MARGIN（2026-12-08）：原本跟模擬軌跡的最快速度一樣，實機在最快那段
+# 一定落後、要等停穩；給 1.5 倍餘裕跟得比較緊。MOTOR_MAX 120 < 馬達 Velocity Limit（XM540-W270 128、XH540-W270 167），
+# 超過 Velocity Limit 馬達會拒絕這次寫入
+MOTOR_MARGIN = 1.5
+MOTOR_MAX = 120
 MIN_SPEED = 5         # 速度下限（0 在 driver 是全速，不能送）
 DEFAULT_SPEED = 30    # 網頁還沒送過速度時用這個
 SYNC_TIME = 1.5       # 模擬的手臂用幾秒移到實機的姿勢（只動模擬）
 SYNC_TIMEOUT = 5.0    # 模擬幾秒還沒到就放棄
 SYNC_TOL = 0.01       # 模擬跟目標差幾 rad 以內算到了（≈0.6°）
 LIMIT_TOL = 0.05      # 實機超出 MoveIt 關節範圍這麼多（rad，≈3°）以內就夾回範圍內，再多就不開
-STILL = 0.3           # MoveIt 的手臂幾秒沒變算停住
-SETTLE_TIME = 0.5     # MoveIt 停住後，實機幾秒沒再更接近目標算停穩（停穩後回報跟目標差多少）
+# 開跟隨時的起點（2026-12-09，使用者要的）：原本模擬對齊到「量到的角度」，但量到的已經被重力壓低（只有 P 控制的穩態誤差，
+# 肩膀約 20～60 刻度），之後送的指令 = 量到的 → 比馬達原本在撐的目標低 → 開一次跟隨手就往下掉一次。
+# 改成：每顆馬達最後收到的 /joint_commands（自己或 rl_reach_node 發的，= 馬達正在撐的目標）跟量到的差都在 HELD_TOL 刻度內，
+# 就對齊到那組指令；有任何一顆差太多（driver 重開過、指令過期）或沒收過指令，照舊用量到的。HELD_TOL 要實測再調。
+HELD_TOL = 100
+# 停住、停穩的判定（2026-12-08 子三使用者：拍影片嫌慢）：0.3 → 0.15、0.5 → 0.2。任務管理每一步都等「停穩」，
+# 原本 MoveIt 到了之後固定要 0.8 秒（一次取放 8 步 ≈ 6.5 秒）。停穩時實機一般只差 13～44 刻度（到位紀錄），
+# 收斂在前 0.1～0.2 秒就差不多完成
+STILL = 0.15          # MoveIt 的手臂幾秒沒變算停住
+SETTLE_TIME = 0.2     # MoveIt 停住後，實機幾秒沒再更接近目標算停穩（停穩後回報跟目標差多少）
+STATUS_FOLLOW = 0.1   # 跟隨中每幾秒發一次 /arm_real_status（其他狀態每秒一次）：停穩可能比 moveit_bridge 回報「到了」還早，
+                      # 任務管理只認回報之後收到的狀態，每秒一次的話最多要多等 1 秒
 FOLLOW_TOL = 57       # 停住後實機跟目標差幾個刻度以內算正常（≈5°）
 STUCK_TIME = 2.0      # 停住後實機幾秒沒有更接近目標就停
 REAL_TIMEOUT = 1.0    # 幾秒沒收到 driver 的馬達位置就停
@@ -100,6 +116,7 @@ class RealArmBridge(Node):
         self.q_t = 0.0                 # MoveIt 的手臂上次在動的時間
         self.real = {}                 # driver：馬達 ID → 刻度
         self.real_t = 0.0              # 上次收到 driver 馬達位置的時間
+        self.held = {}                 # /joint_commands：馬達 ID → 最後收到的指令刻度（馬達正在撐的目標，見 HELD_TOL）
         self.speed = DEFAULT_SPEED     # 網頁的速度（/arm_speed_cmd）
         self.state = "off"             # off：不送 / sync：模擬移到實機的姿勢 / follow：跟著 MoveIt
         self.sync_q, self.sync_t = {}, 0.0     # 模擬要移到的姿勢（每隻手 7 軸）、什麼時候開始
@@ -112,9 +129,11 @@ class RealArmBridge(Node):
         self.status_pub = self.create_publisher(String, "/arm_real_status", 10)
         self.create_subscription(JointState, "/joint_states", self._joint_states_cb, 50)
         self.create_subscription(Bool, "/arm_real_enable", self._enable_cb, 10)
+        self.create_subscription(JointState, "/joint_commands", self._commands_cb, 50)
         self.create_subscription(Float64, "/arm_speed_cmd", lambda m: setattr(self, "speed", m.data), 10)
         self.create_timer(1.0 / RATE, self._tick)
-        self.create_timer(1.0, self._publish_status)          # 每秒補送狀態：網頁晚連上也看得到
+        self.status_t = 0.0            # 上次發 /arm_real_status 的時間
+        self.create_timer(STATUS_FOLLOW, self._status_tick)   # 補送狀態：網頁晚連上也看得到（跟隨中更密，見 STATUS_FOLLOW）
         skipped = [ARMS[a]["label"] for a in ARMS if a not in self.arms]
         self.who = "、".join(ARMS[a]["label"] for a in self.arms)
         self.skip_note = f"；{'、'.join(skipped)}還沒校正，只動模擬" if skipped else ""
@@ -130,12 +149,17 @@ class RealArmBridge(Node):
             self.get_logger().error(f"設定檢查沒過：{msg}")
         self._say(f"關閉。按「實機跟隨」開始（實機：{self.who}，馬達 {self.motors}{self.skip_note}）。{last_check()[1]}")
 
+    def _status_tick(self):
+        if self.state == "follow" or time.time() - self.status_t >= 1.0:
+            self._publish_status()
+
     def _publish_status(self):
         # 網頁只看 state / msg / warn。另外附給任務管理（sp3_task_manager）用的：
         #   settled：跟隨中、MoveIt 停住、實機也停穩了（同「實機停穩」那則訊息的條件；目標沒變就一直是 true）
         #   stamp：發布時間
         d = dict(self.status, settled=self.state == "follow" and self.settle is True, stamp=time.time())
         self.status_pub.publish(String(data=json.dumps(d, ensure_ascii=False)))
+        self.status_t = time.time()
 
     def _say(self, msg, warn=False):
         """狀態 → 終端機 + 網頁（/arm_real_status）"""
@@ -160,6 +184,12 @@ class RealArmBridge(Node):
         if from_driver:
             self.real_t = time.time()
 
+    def _commands_cb(self, msg):
+        """記每顆馬達最後收到的指令（driver 的格式：name = 馬達 ID、position = 刻度）"""
+        for name, pos in zip(msg.name, msg.position):
+            if name.isdigit():
+                self.held[int(name)] = pos
+
     def _target(self):
         """MoveIt 目前姿勢 → ({馬達 ID: 刻度}, 實機限制的警告)；還沒收到 MoveIt 回傳 (None, None)"""
         target, warn = {}, []
@@ -172,7 +202,8 @@ class RealArmBridge(Node):
         return target, warn
 
     def _speed(self):
-        return int(np.clip(self.speed, MIN_SPEED, MAX_SPEED))
+        """送給馬達的 Profile Velocity（見 MOTOR_MARGIN）"""
+        return int(np.clip(min(self.speed, MAX_SPEED) * MOTOR_MARGIN, MIN_SPEED, MOTOR_MAX))
 
     # ---------- 到位紀錄：分出「馬達沒轉到」還是「模型跟實機不一樣」----------
     def _diag(self, arm, target):
@@ -259,9 +290,19 @@ class RealArmBridge(Node):
                                 (f"沒有 ID {missing}" if missing else "超過 1 秒沒更新") + "）")
         if time.time() - self.q_t < STILL:
             return self._refuse("MoveIt 正在動，等它停了再開")
-        goal_q = {}
+        goal_q, src = {}, []
         for a in self.arms:
             ticks = [self.real[m] for m in ARMS[a]["motors"]]
+            held = [self.held.get(m) for m in ARMS[a]["motors"]]
+            if all(h is not None for h in held):
+                diff = max(abs(h - t) for h, t in zip(held, ticks))
+                if diff <= HELD_TOL:
+                    ticks = held
+                    src.append(f"{ARMS[a]['label']}用馬達正在撐的指令（跟量到的最多差 {diff:.0f} 刻度）")
+                else:
+                    src.append(f"{ARMS[a]['label']}用量到的角度（指令跟量到的差 {diff:.0f} 刻度 > {HELD_TOL}，可能 driver 重開過）")
+            else:
+                src.append(f"{ARMS[a]['label']}用量到的角度（還沒收過指令）")
             q = ticks_to_rad(a, ticks)
             lo, hi = self.limits[a]
             out = [f"{ARMS[a]['label']}第 {i + 1} 軸{LABELS[i]}（{m} 號 刻度 {t:.0f}）= {np.degrees(q[i]):.0f}°，"
@@ -283,7 +324,7 @@ class RealArmBridge(Node):
                                       time_from_start=Duration(sec=int(SYNC_TIME), nanosec=int(SYNC_TIME % 1 * 1e9)))
             goal = FollowJointTrajectory.Goal(trajectory=JointTrajectory(joint_names=ARMS[a]["joints"], points=[pt]))
             self.sim[a].send_goal_async(goal).add_done_callback(lambda f, a=a: self._sync_accepted(a, f))
-        self._say("對齊中：模擬的手臂移到實機目前的姿勢（實機不動）" + self.check_note)
+        self._say("對齊中：模擬的手臂移到實機目前的姿勢（實機不動）；" + "、".join(src) + self.check_note)
 
     def _sync_accepted(self, arm, fut):
         if self.state == "sync" and not fut.result().accepted:

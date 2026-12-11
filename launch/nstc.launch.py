@@ -1,4 +1,4 @@
-"""nstc 系統 launch：ZED、手臂馬達驅動、雙手、影像處理、網頁通訊、手臂 MoveIt + 實機橋接。
+"""nstc 系統 launch：ZED、兩腕 D435i、手臂馬達驅動、雙手、影像處理、網頁通訊、手臂 MoveIt + 實機橋接。
 
 由 ros2_adult 的 usb_cam/launch/camera.launch.py 精簡而來（2026-11-12），
 拿掉步態、IMU、USB 相機、GPIO 開關、熱點、拍照與 http_server。
@@ -9,6 +9,8 @@
     ros2 launch ~/nstc/launch/nstc.launch.py hands:=left     # 只接左手
     ros2 launch ~/nstc/launch/nstc.launch.py hands:=none     # 不開手
     ros2 launch ~/nstc/launch/nstc.launch.py arm:=false      # 不開手臂 MoveIt / 橋接
+    ros2 launch ~/nstc/launch/nstc.launch.py wrist_cams:=none  # 不開兩腕 D435i（right / left 只開一顆）
+    ros2 launch ~/nstc/launch/nstc.launch.py wrist_align:=false # D435i 深度不對齊彩色（預設對齊；每顆 CPU ~57% → ~9%）
 
 手臂的實機跟隨開起來是關的，要在網頁 IK 面板按「實機跟隨」或送 /arm_real_enable 才會動。
 self_check.py 要在開這支之前跑（driver_node 開著會佔住 U2D2）。
@@ -19,7 +21,7 @@ import os
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, GroupAction, IncludeLaunchDescription
+from launch.actions import DeclareLaunchArgument, GroupAction, IncludeLaunchDescription, OpaqueFunction
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PythonExpression
@@ -34,6 +36,12 @@ def generate_launch_description():
         'hands', default_value='both',
         description="要啟動哪幾隻手：'both'（預設）/ 'left' / 'right' / 'none'")
     hands = LaunchConfiguration('hands')
+    wrist_cams_arg = DeclareLaunchArgument(
+        'wrist_cams', default_value='both',
+        description="兩腕 D435i 開哪幾顆：'both'（預設）/ 'right' / 'left' / 'none'")
+    wrist_align_arg = DeclareLaunchArgument(
+        'wrist_align', default_value='',
+        description="兩腕 D435i 深度對齊彩色：'true' / 'false'；空的 = 照 wrist_cameras.yaml（目前開）")
     arm_arg = DeclareLaunchArgument(
         'arm', default_value='true',
         description="'false' = 不開手臂 MoveIt、網頁橋接、實機橋接")
@@ -49,6 +57,20 @@ def generate_launch_description():
                           'publish_tf': 'false',
                           'publish_map_tf': 'false'}.items(),
     )
+
+    # 1b) 兩腕 RealSense D435i（drivers/wrist_cameras，設定在它的 config/wrist_cameras.yaml）
+    #     wrist_cams:=none 時完全不找這個套件（沒 build 也能開系統）
+    def _wrist_cams(context):
+        cams = LaunchConfiguration('wrist_cams').perform(context).strip().lower()
+        if cams in ('none', 'false', ''):
+            return []
+        return [IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(os.path.join(
+                get_package_share_directory('wrist_cameras'), 'launch', 'wrist_cameras.launch.py')),
+            launch_arguments={'cams': cams,
+                              'align': LaunchConfiguration('wrist_align').perform(context)}.items(),
+        )]
+    wrist_cams_launch = OpaqueFunction(function=_wrist_cams)
 
     # 2) 手臂馬達驅動（Dynamixel，原樣沿用 ros2_adult）與非 MoveIt 的手臂控制
     driver_node = Node(
@@ -105,9 +127,11 @@ def generate_launch_description():
 
     return LaunchDescription([
         hands_arg,
+        wrist_cams_arg,
+        wrist_align_arg,
         arm_arg,
         GroupAction(actions=[
-            zed_launch, driver_node, motion_node, hands_launch,
+            zed_launch, wrist_cams_launch, driver_node, motion_node, hands_launch,
             image_node, depth_process_node, overlap_node, camera_param_bridge_node,
             web_video, rosbridge_node, arm_launch,
         ]),

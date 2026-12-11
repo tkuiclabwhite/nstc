@@ -48,22 +48,25 @@ def parse_urdf(path):
     links = {}
     for link in root.findall("link"):
         d = {"mesh": None, "vo": {"xyz": [0.0, 0.0, 0.0], "rpy": [0.0, 0.0, 0.0]}}
-        v = link.find("visual")
-        if v is not None:
+        # 一個 link 可以有好幾個 <visual>（2026-12-09 新 URDF 的頭：printed／servo／camera）：第一個照舊放 d，其餘放 d["extra"]
+        for i, v in enumerate(link.findall("visual")):
+            e = d if i == 0 else {"mesh": None, "vo": {"xyz": [0.0, 0.0, 0.0], "rpy": [0.0, 0.0, 0.0]}}
             o = v.find("origin")
             if o is not None:
-                d["vo"] = {"xyz": _floats(o.get("xyz")), "rpy": _floats(o.get("rpy"))}
+                e["vo"] = {"xyz": _floats(o.get("xyz")), "rpy": _floats(o.get("rpy"))}
             m = v.find("geometry/mesh")
             if m is not None:
-                d["mesh"] = m.get("filename", "").split("meshes/")[-1]      # 例如 hand_r/index_distal.STL
+                e["mesh"] = m.get("filename", "").split("meshes/")[-1]      # 例如 hand_r/index_distal.STL
             mat = v.find("material")
             if mat is not None:
                 c = mat.find("color")
                 rgba = c.get("rgba") if c is not None else global_mat.get(mat.get("name"))
                 if rgba:
-                    d["color"] = _rgba_to_int(rgba)
+                    e["color"] = _rgba_to_int(rgba)
                 if mat.get("name"):                  # 有名字的材質（silver、BlackAccent、stand）網頁用它的顏色，其他維持藍色
-                    d["matName"] = mat.get("name")
+                    e["matName"] = mat.get("name")
+            if i > 0 and e["mesh"]:
+                d.setdefault("extra", []).append(e)
         links[link.get("name")] = d
     joints = {}
     for j in root.findall("joint"):
@@ -79,6 +82,19 @@ def parse_urdf(path):
                           "offset": float(mim.get("offset", 0))}
         joints[j.get("name")] = d
     return links, joints
+
+
+def neck_motors(path):
+    """neck_head.yaml 的 motors → {URDF 關節名: {id, sign, zero}}；讀不到就空的（網頁的頭不動，其他照常）"""
+    try:
+        import yaml
+        with open(path, encoding="utf-8") as f:
+            motors = yaml.safe_load(f)["motors"]
+        return {j: {"id": int(m["motor_id"]), "sign": float(m["sign"]), "zero": float(m.get("zero_tick", 2048))}
+                for j, m in motors.items()}
+    except Exception as e:
+        print(f"⚠ 讀不到頭部馬達設定 {path}（{e}），網頁的頭不會跟著轉")
+        return {}
 
 
 def stl_positions(path):
@@ -104,12 +120,13 @@ def main():
     ap.add_argument("--meshes", default=os.path.join(urdf_pkg, "meshes"))
     ap.add_argument("--template", default=os.path.join(WEB, "RobotViewer.template.html"))
     ap.add_argument("--out", default=os.path.join(WEB, "RobotViewer.html"))
+    ap.add_argument("--neck", default=os.path.normpath(os.path.join(PKG, "..", "..", "head_tf", "config", "neck_head.yaml")),
+                    help="頭部馬達換算（head_tf 的 neck_head.yaml），網頁照 /head_tf/status 的刻度轉頭")
     args = ap.parse_args()
 
     links, joints = parse_urdf(args.urdf)
     meshes, raw = {}, 0
-    for d in links.values():
-        f = d["mesh"]
+    for f in [e["mesh"] for d in links.values() for e in [d] + d.get("extra", [])]:
         if f and f not in meshes:
             path = os.path.join(args.meshes, f)
             if not os.path.exists(path):
@@ -117,8 +134,9 @@ def main():
                 continue
             raw += os.path.getsize(path)
             meshes[f] = quantize(stl_positions(path))
+    neck = neck_motors(args.neck)
     tpl = open(args.template, encoding="utf-8").read()
-    for key, val in (("URDF_LINKS", links), ("URDF_JOINTS", joints), ("MESH_DATA", meshes)):
+    for key, val in (("URDF_LINKS", links), ("URDF_JOINTS", joints), ("MESH_DATA", meshes), ("NECK_MOTORS", neck)):
         mark = f"__{key}__"
         if tpl.count(mark) != 1:
             raise SystemExit(f"樣板裡 {mark} 應該剛好一個")

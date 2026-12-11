@@ -208,6 +208,8 @@ canvas{display:block}
 const URDF_LINKS  = __URDF_LINKS__;
 const URDF_JOINTS = __URDF_JOINTS__;
 const MESH_DATA   = __MESH_DATA__;
+// 頭部三軸：URDF 關節名 → {id, sign, zero}（build_viewer.py 從 head_tf/config/neck_head.yaml 讀；角度 = sign×(刻度−zero)×2π/4096）
+const NECK_MOTORS = __NECK_MOTORS__;
 // ════════════════════════════════════════════════════════════
 //  換算常數
 // ════════════════════════════════════════════════════════════
@@ -771,6 +773,11 @@ function buildLink(linkName, parentGroup) {
     const mesh=makeMesh(ld.mesh, ld.matName ? ld.color : undefined);
     if (mesh) { mesh.position.set(...ld.vo.xyz); setRPY(mesh,ld.vo.rpy); grp.add(mesh); }
   }
+  // 同一個 link 的其他 <visual>（2026-12-09 頭部 printed／servo／camera），build_viewer.py 放在 extra
+  for (const ex of (ld?.extra || [])) {
+    const m2=makeMesh(ex.mesh, ex.matName ? ex.color : undefined);
+    if (m2) { m2.position.set(...ex.vo.xyz); setRPY(m2,ex.vo.rpy); grp.add(m2); }
+  }
   for (const [jname,jd] of Object.entries(URDF_JOINTS)) {
     if (jd.parent!==linkName) continue;
     const offsetGrp=new THREE.Group(); offsetGrp.name=jname+'_offset';
@@ -1032,6 +1039,18 @@ const STATIC_LINKS = new Set(['base_link', 'Rarm_base_link', 'Larm_base_link']);
       for (let j = i + 1; j < hand.length; j++)
         _adjacentPairs.add([hand[i], hand[j]].sort().join('|'));
   }
+  // 2026-12-09 新 URDF：手腕 D435（裝在第 7 軸上，跟手掌、手腕包圍盒一定重疊）、脖子到頭各段，彼此不檢查
+  const _groups = [
+    ['realsense_mount_link', 'realsense_d435_link', 'Rwrist_Link', 'Rwrist1_Link',
+     ...Object.keys(URDF_LINKS).filter(n => n.startsWith('rh_'))],
+    ['left_realsense_mount_link', 'left_realsense_d435_link', 'Lwrist_Link', 'Lwrist1_Link',
+     ...Object.keys(URDF_LINKS).filter(n => n.startsWith('lh_'))],
+    ['neck_base_link', 'neck_yaw_Link', 'neck_pitch_Link', 'head_Link'],
+  ];
+  for (const g of _groups)
+    for (let i = 0; i < g.length; i++)
+      for (let j = i + 1; j < g.length; j++)
+        _adjacentPairs.add([g[i], g[j]].sort().join('|'));
 })();
 
 // ── 緊貼包圍盒 ───────────────────────────────────────────────
@@ -1169,6 +1188,7 @@ ros.on('connection', ()=>{
   startIkPanel();
   startRealPanel();
   startExtObstacles();
+  startHeadSub();
 });
 ros.on('error', ()=>{
   connectFlag=false;
@@ -1265,6 +1285,30 @@ function startJointSub() {
     if (!timer) timer=setTimeout(flush, Math.max(0, 50-(Date.now()-lastTime)));
   });
   setHud('js','dot-warn','/joint_commands: 接收中');
+}
+
+// ── /head_tf/status（頭部，2026-12-09）──────────────────────────
+// 頭部馬達 28/29/30 走 Head_Topic，不在 /joint_commands → 藍色的頭原本永遠朝前。
+// head_tf neck_tf_publisher（vision.launch 會開）5 Hz 發 JSON，裡面有三顆的刻度（超出允許範圍也有）；
+// 換成角度後交給動畫迴圈，約 0.2 秒轉過去（5 Hz 直接套會一格一格跳）。橘色幽靈有的話也一起轉。沒開 vision 時頭停在 0°。
+let headSub=null;
+function startHeadSub() {
+  if (headSub) headSub.unsubscribe();
+  if (!Object.keys(NECK_MOTORS).length) return;
+  headSub=new ROSLIB.Topic({ ros, name:'/head_tf/status', messageType:'std_msgs/String' });
+  headSub.subscribe(msg=>{
+    let st; try { st=JSON.parse(msg.data); } catch (e) { return; }
+    const ticks=st.ticks||{};
+    for (const [jn, m] of Object.entries(NECK_MOTORS)) {
+      const t=ticks[String(m.id)];
+      if (t==null || !URDF_JOINTS[jn]) continue;
+      const rad=m.sign*(t-m.zero)*2*Math.PI/4096;
+      if (animCurrent[jn]===undefined) animCurrent[jn]=0;   // 動畫迴圈把沒初始化的關節當成已經到了（cur = 目標），先從 0 開始
+      const cur=animCurrent[jn];
+      animTarget[jn]={rad, vel:Math.max(Math.abs(rad-cur)/0.2, 0.05)};
+      if (ghostGroup) ghostSetJoint(jn, rad);
+    }
+  });
 }
 
 // ── /cb_{left,right}_hand_state（Linker Hand O6）──────────────

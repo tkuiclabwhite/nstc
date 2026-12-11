@@ -95,9 +95,17 @@ FLOOR_SIZE = 3.0     # 地板在 MoveIt 裡用多大的薄板代表（m）
 PLAN_TIME = 3.0      # MoveIt 每次規劃最多想幾秒
 MAX_VEL = 2.3824     # joint_limits.yaml 的 max_velocity，網頁速度換成倍率用
 RAD_PER_SEC_PER_SPEED = 0.229 * 2 * np.pi / 60
-SLOW = 0.3           # 最後直線靠近用的速度比例
+# 最後直線靠近（和往後退開）用的速度比例（× 網頁速度）。2026-12-08 子三使用者（拍影片，一次取放要走三段）：0.3 → 0.6，
+# 最後 DECEL_DIST 一樣照 √剩下的距離 減到 0
+SLOW = 0.6
 DECEL_DIST = 0.05    # 直線靠近的最後幾公尺開始減速（速度 ∝ √剩下的距離，到目標 = 0）
 MAX_ACC = 1.0        # joint_limits.yaml 的 max_acceleration（rad/s²），乘上速度倍率（同 MoveIt 的 acceleration scaling）
+# 2026-12-08（子三使用者：拍成果影片，手臂動得太慢）：加速度不再跟網頁速度綁在一起。原本 = MAX_ACC × 速度倍率，
+# 速度 30 時只有 0.3 rad/s²，一般 30° 的動作還沒加速到速度上限就要減速（一趟 2.6 秒）。bridge 自己排時間的軌跡
+# （直接轉過去、移到預備點＋直線靠近、回站姿）固定用 ACCEL（同任務管理照 ready 路線走的 1.5，實機跑過）→ 約 1.2 秒；
+# MoveIt 規劃的路線加速度倍率開到 1.0（= joint_limits 的 1.0 rad/s²）。最後 10 cm 直線靠近的速度見 SLOW
+ACCEL = 1.5
+MAX_SPEED_CMD = 80   # /arm_speed_cmd 最多用到這麼多（同 real_arm_bridge MAX_SPEED）：軌跡不能比實機馬達的上限快
 TABLE_SIZE = 20000   # IK 起點表：每隻手事先擺這麼多個隨機姿勢，記下掌心位置和朝向
 IK_ITERS = 100       # IK 疊代上限（解得出來的通常 20~40 次就收斂；固定整個姿態時給兩倍）
 N_SEED = 32          # IK 除了目前姿勢、站姿以外，再從起點表挑幾個「掌心已經很接近目標」的當起點
@@ -574,9 +582,11 @@ class MoveItBridge(Node):
         if not all(j in self.q for a in ARMS for j in ARMS[a]["joints"]):
             return
         names, vals = [], []
-        for a in ARMS:                                  # 手指一直是張開的（0）：手掌另外控制，網頁畫的手指不代表實機
+        for a in ARMS:
+            # 手指：/joint_states 有的就用（2026-12-08 起 sp3 任務管理把靈巧手實際的手指角度發到 /joint_states，
+            # MoveIt 的規劃、碰撞檢查也是用它），沒有 = 張開（0）
             names += ARMS[a]["joints"] + list(ARMS[a]["fingers"])
-            vals += list(self.qa(a)) + [0.0] * len(ARMS[a]["fingers"])
+            vals += list(self.qa(a)) + [float(self.q.get(f, 0.0)) for f in ARMS[a]["fingers"]]
         vals = np.array(vals)
         moved = self.sent is None or np.abs(vals - self.sent).max() > 1e-4
         if moved:
@@ -725,7 +735,7 @@ class MoveItBridge(Node):
 
     # ---------- 指令 ----------
     def _speed_cb(self, msg):
-        self.speed = float(np.clip(msg.data * RAD_PER_SEC_PER_SPEED / MAX_VEL, 0.05, 1.0))
+        self.speed = float(np.clip(min(msg.data, MAX_SPEED_CMD) * RAD_PER_SEC_PER_SPEED / MAX_VEL, 0.05, 1.0))
 
     def _real_status_cb(self, msg):
         try:
@@ -1488,7 +1498,7 @@ class MoveItBridge(Node):
 
     def _timed(self, arm, path, v_lim, names=None):
         """關節角清單 → 排好時間的軌跡（起點、終點速度 0）。names = 關節名稱（不給就用這隻手的 7 軸）"""
-        t, qd, keep = time_path(path, v_lim, MAX_ACC * max(self.speed, 0.02))
+        t, qd, keep = time_path(path, v_lim, ACCEL)
         P = np.asarray(path, float)[keep]
         jt = JointTrajectory(joint_names=list(names or ARMS[arm]["joints"]))
         for q, v, ti in zip(P, qd, t):
@@ -1592,7 +1602,8 @@ class MoveItBridge(Node):
         goal = MoveGroup.Goal()
         r = goal.request
         r.group_name, r.num_planning_attempts, r.allowed_planning_time = group, 5, PLAN_TIME
-        r.max_velocity_scaling_factor = r.max_acceleration_scaling_factor = self.speed
+        r.max_velocity_scaling_factor = self.speed
+        r.max_acceleration_scaling_factor = 1.0      # 加速度不跟速度綁（見 ACCEL）
         r.start_state.is_diff = True
         r.goal_constraints = [constraints]
         goal.planning_options.plan_only = True

@@ -739,4 +739,15 @@
     <disable_collisions link1="rh_thumb_distal" link2="rh_thumb_metacarpals" reason="Adjacent"/>
     <disable_collisions link1="rh_thumb_distal" link2="rh_thumb_metacarpals_base2" reason="Never"/>
     <disable_collisions link1="rh_thumb_metacarpals" link2="rh_thumb_metacarpals_base2" reason="Adjacent"/>
+    <!--2026-12-09 新 URDF（頭＋雙手腕 D435）：相鄰 8 組＋預設姿勢就碰到 2 組（D435 固定座和手掌重疊約 1 mm，兩個都鎖在第 7 軸上）。用 FCL 照網格算（collisions_updater 這台跑不完）；沒加「永遠不會碰」的配對，頭和手臂之間照常檢查-->
+    <disable_collisions link1="Lwrist1_Link" link2="left_realsense_mount_link" reason="Adjacent"/>
+    <disable_collisions link1="Rwrist1_Link" link2="realsense_mount_link" reason="Adjacent"/>
+    <disable_collisions link1="base_link" link2="neck_base_link" reason="Adjacent"/>
+    <disable_collisions link1="head_Link" link2="neck_pitch_Link" reason="Adjacent"/>
+    <disable_collisions link1="left_realsense_d435_link" link2="left_realsense_mount_link" reason="Adjacent"/>
+    <disable_collisions link1="neck_base_link" link2="neck_yaw_Link" reason="Adjacent"/>
+    <disable_collisions link1="neck_pitch_Link" link2="neck_yaw_Link" reason="Adjacent"/>
+    <disable_collisions link1="realsense_d435_link" link2="realsense_mount_link" reason="Adjacent"/>
+    <disable_collisions link1="left_realsense_mount_link" link2="lh_hand_base_link" reason="Default"/>
+    <disable_collisions link1="realsense_mount_link" link2="rh_hand_base_link" reason="Default"/>
 </robot>
